@@ -107,9 +107,8 @@ fn up_adds_a_second_repo_live_and_wires_the_project() -> TestResult<()> {
         serde_json::from_str::<Value>(&onboarded)?["repo_id"],
         "alpha"
     );
-    fs::remove_file(alpha.join(".agents/mcp_config.json"))?;
-    fixture.cli(&alpha, "owner", &["connect", "antigravity"])?;
-    assert!(alpha.join(".agents/mcp_config.json").is_file());
+    fixture.cli(&alpha, "owner", &["connect"])?;
+    assert!(alpha.join("AGENTS.md").is_file());
     let status = fixture.cli(&alpha, "owner", &["status", "--json"])?;
     assert_eq!(serde_json::from_str::<Value>(&status)?["count"], 1);
     let remote = beta
@@ -132,15 +131,7 @@ fn up_adds_a_second_repo_live_and_wires_the_project() -> TestResult<()> {
     assert_eq!(export["report"]["pushed"], false);
     let log = fs::read_to_string(fixture.root.join("owner/daemon.log"))?;
     assert_eq!(log.matches("listening on").count(), 1);
-    for config in [
-        ".mcp.json",
-        ".cursor/mcp.json",
-        ".codex/config.toml",
-        ".agents/mcp_config.json",
-    ] {
-        assert!(alpha.join(config).is_file());
-        git(&alpha, &["check-ignore", "--", config])?;
-    }
+    assert!(alpha.join("CLAUDE.md").is_file());
     let rules = fs::read_to_string(alpha.join("AGENTS.md"))?;
     assert!(rules.contains("Existing project rules"));
     assert_eq!(rules.matches("<!-- sace:begin -->").count(), 1);
@@ -178,8 +169,8 @@ fn share_join_verifies_the_server_and_writes_a_project_connection() -> TestResul
     }
     let stored = fixture.root.join("peer/remotes.toml");
     assert!(stored.is_file());
-    assert!(invitee.join(".mcp.json").is_file());
-    assert!(!fs::read_to_string(invitee.join(".mcp.json"))?.contains("sace_tok_"));
+    assert!(invitee.join("AGENTS.md").is_file());
+    assert!(!fs::read_to_string(invitee.join("AGENTS.md"))?.contains("sace_tok_"));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -223,7 +214,7 @@ fn doctor_detects_language_and_project_manifest() -> TestResult<()> {
 
 #[tokio::test]
 async fn stats_summarizes_private_mcp_telemetry() -> TestResult<()> {
-    use sace_server::proxy::{HttpMcpClient, ProxyConfig};
+    use sace_server::http_client::{HttpClient, HttpClientConfig};
     use serde_json::json;
     use std::time::Duration;
 
@@ -234,55 +225,44 @@ async fn stats_summarizes_private_mcp_telemetry() -> TestResult<()> {
 
     fixture.cli(&repo, "owner", &["up"])?;
     let token = fs::read_to_string(fixture.root.join("owner/local-admin.token"))?;
-    let mut client = HttpMcpClient::new(&ProxyConfig {
-        endpoint_url: format!("http://{}/v1/repos/alpha/mcp?profile=full", fixture.bind),
+    let client = HttpClient::new(&HttpClientConfig {
+        endpoint_url: format!("http://{}/v1/repos/alpha/sgp", fixture.bind),
         bearer_token: token.clone(),
         ca_pem: None,
         max_retries: 0,
     })?;
-    client
-        .send(&json!({
-            "jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-03-26", "capabilities": {},
-                "clientInfo": {"name": "telemetry-test", "version": "1"}
-            }
-        }))
-        .await?;
-    let session = client
-        .session_id()
-        .ok_or("missing MCP session")?
-        .to_string();
-
+    let session = "telemetry-test-session";
     let source = "# Original readme";
-    let reply = client
-        .send(&json!({
-            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-            "params": {
-                "name": "read_container",
-                "_meta": {"progressToken": "telemetry-test"},
-                "arguments": {"path": "README.md", "bodies": true, "ref": "main"}
-            }
-        }))
+    let (_s1, _h1, reply1) = client
+        .post_sgp(
+            &json!({
+                "tx": { "ref": "main" },
+                "steps": [{ "op": "read", "scope": "file", "path": "README.md", "bodies": true }]
+            }),
+            Some(session),
+            None,
+            Some("telemetry-test"),
+        )
         .await?;
-    assert!(
-        reply
-            .iter()
-            .any(|message| message.to_string().contains(source))
-    );
-    let reply = client
-        .send(&json!({
-            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-            "params": {"name": "read_symbol", "arguments": {"symbol_id": &token, "ref": &token}}
-        }))
+    assert!(reply1.to_string().contains(source));
+    let (_s2, _h2, reply2) = client
+        .post_sgp(
+            &json!({
+                "tx": { "ref": &token },
+                "steps": [{ "op": "read", "target": &token }]
+            }),
+            Some(session),
+            None,
+            Some("telemetry-test"),
+        )
         .await?;
-    assert_eq!(reply[0]["result"]["isError"], true);
+    assert_eq!(reply2["ok"], false);
 
     let path = fixture.root.join("owner/data/agent-metrics.jsonl");
     let log = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             if let Ok(log) = fs::read_to_string(&path)
-                && log.lines().count() == 3
+                && log.lines().count() == 2
                 && log.ends_with('\n')
             {
                 break log;
@@ -292,24 +272,20 @@ async fn stats_summarizes_private_mcp_telemetry() -> TestResult<()> {
     })
     .await?;
     assert!(!log.contains(token.trim()));
-    assert!(!log.contains(&session));
+    assert!(!log.contains(session));
     assert!(!log.contains(source));
     let events: Vec<Value> = log
         .lines()
         .map(serde_json::from_str)
         .collect::<serde_json::Result<_>>()?;
-    assert_eq!(events[0]["tool"], "initialize");
-    assert_eq!(events[0]["tool_profile"], "full");
+    assert_eq!(events[0]["tool"], "sgp");
+    assert_eq!(events[0]["agent_id"], "sace-local");
+    assert_eq!(events[0]["branch"], "main");
     assert_eq!(events[0]["ok"], true);
+    assert_eq!(events[1]["tool"], "sgp");
+    assert_eq!(events[1]["ok"], false);
     assert_eq!(events[0]["session_id"], events[1]["session_id"]);
-    assert_eq!(events[1]["tool"], "read_container");
-    assert_eq!(events[1]["agent_id"], "sace-local");
-    assert_eq!(events[1]["branch"], "main");
-    assert_eq!(events[1]["ok"], true);
-    assert_eq!(events[2]["tool"], "read_symbol");
-    assert_eq!(events[2]["ok"], false);
-    assert_eq!(events[1]["session_id"], events[2]["session_id"]);
-    assert_ne!(events[1]["session_id"], "");
+    assert_ne!(events[0]["session_id"], "");
     let response_bytes = events
         .iter()
         .map(|event| event["response_bytes"].as_u64().unwrap_or_default())
@@ -332,18 +308,18 @@ async fn stats_summarizes_private_mcp_telemetry() -> TestResult<()> {
         ],
     )?;
     let report: Value = serde_json::from_str(&report)?;
-    assert_eq!(report["total_calls"], 3);
-    assert_eq!(report["ok_calls"], 2);
+    assert_eq!(report["total_calls"], 2);
+    assert_eq!(report["ok_calls"], 1);
     assert_eq!(report["failed_calls"], 1);
     assert_eq!(report["total_response_bytes"], response_bytes);
-    assert_eq!(report["tools"]["read_symbol"]["failures"], 1);
+    assert_eq!(report["tools"]["sgp"]["failures"], 1);
     Ok(())
 }
 
 #[cfg(feature = "experimental-ui")]
 #[tokio::test]
 async fn ui_command_mints_read_only_token_and_authenticates_status_only() -> TestResult<()> {
-    use sace_server::proxy::{HttpMcpClient, ProxyConfig};
+    use sace_server::http_client::{HttpClient, HttpClientConfig};
     use serde_json::json;
 
     let fixture = Fixture::new()?;
@@ -386,7 +362,7 @@ async fn ui_command_mints_read_only_token_and_authenticates_status_only() -> Tes
     assert_ne!(token, admin.trim());
 
     // Live server accepts the minted Role::Read token on GET /v1/status (200 OK).
-    let client = HttpMcpClient::try_from(ProxyConfig {
+    let client = HttpClient::try_from(HttpClientConfig {
         endpoint_url: format!("http://{}/v1/status", fixture.bind),
         bearer_token: token.clone(),
         ca_pem: None,

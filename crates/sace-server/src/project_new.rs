@@ -888,7 +888,7 @@ pub fn scaffold_project(
         let _ = fs::remove_dir_all(&staging);
         return Err(error);
     }
-    fs::canonicalize(&target).map_err(|e| io_error(&target, &e))
+    sace_host::canonical_plain(&target).map_err(|e| io_error(&target, &e))
 }
 
 /// Remove a project directory created by [`scaffold_project`] (rollback of a failed import).
@@ -1078,7 +1078,7 @@ mod tests {
         for template in ProjectTemplate::ALL {
             let name = format!("demo-{template}");
             let root = scaffold_project(&dir, &request(&name, template)).unwrap();
-            assert_eq!(root, fs::canonicalize(dir.join(&name)).unwrap());
+            assert_eq!(root, sace_host::canonical_plain(&dir.join(&name)).unwrap());
             assert!(!root.join(".git").exists(), "{template}: zero Git");
             for f in template_files(template, &name, Some("Demo \"quoted\" \\ app")) {
                 let on_disk = fs::read_to_string(root.join(scaffold_path(template, &name, &f)))

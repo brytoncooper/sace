@@ -403,18 +403,19 @@ pub fn discover_test_suites(root: &Path, config: Option<&RepoConfig>) -> Vec<Res
 }
 
 /// Whether discovered `suite`'s program can start on this machine: a repo-relative program
-/// (`vendor/bin/phpunit`, `./gradlew`) must exist under `root`, any other must resolve on the
-/// `PATH`.
+/// (`vendor/bin/phpunit`, `./gradlew`) must resolve under `root`, any other must resolve on the
+/// `PATH` (through `sace_host::resolve_program` with Windows `PATHEXT` support, #222 L1).
 pub fn suite_program_available(root: &Path, suite: &ResolvedSuite) -> bool {
     let Some(program) = suite.command.first() else {
         return false;
     };
-    if program.contains('/') {
+    if program.contains(['/', '\\']) {
         let dir = suite
             .cwd
             .as_deref()
             .map_or_else(|| root.to_path_buf(), |cwd| root.join(cwd));
-        return dir.join(program).is_file();
+        return sace_host::resolve_program(program, Some(sace_host::ProjectBins::only(&dir)))
+            .is_some();
     }
     installed(program)
 }

@@ -140,22 +140,49 @@ pub fn is_builtin_command(command: &[String]) -> bool {
 }
 
 /// Locate the bundle of `command` (see the module docs); `None` when there is nothing to pin.
+///
+/// Walks every ancestor of the script entry up to the nearest package manifest (stopping at a
+/// `.git` boundary so standalone scripts never climb into an unrelated parent directory), and
+/// skips interpreter flag values such as `--loader ./hooks.mjs` (#222 M11).
 pub fn locate_bundle(command: &[String]) -> Option<BundleSource> {
     if is_builtin_command(command) {
         return None;
     }
-    for (arg_index, arg) in command.iter().enumerate().skip(1) {
-        if arg.starts_with('-') || !Path::new(arg).is_file() {
+    let mut arg_index = 1;
+    let mut end_of_flags = false;
+    while let Some(arg) = command.get(arg_index) {
+        if !end_of_flags {
+            if arg == "--" {
+                end_of_flags = true;
+                arg_index += 1;
+                continue;
+            }
+            if arg.starts_with('-') {
+                arg_index += if !arg.contains('=') && interpreter_flag_takes_value(arg) {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+        }
+        if !Path::new(arg).is_file() {
+            arg_index += 1;
             continue;
         }
         let entry = absolute(Path::new(arg));
-        let package_root = entry
-            .parent()
-            .into_iter()
-            .flat_map(|dir| [Some(dir), dir.parent()])
-            .flatten()
-            .find(|dir| PACKAGE_MANIFESTS.iter().any(|m| dir.join(m).is_file()))
-            .map(Path::to_path_buf);
+        let mut package_root = None;
+        if let Some(parent) = entry.parent() {
+            for dir in parent.ancestors() {
+                if PACKAGE_MANIFESTS.iter().any(|m| dir.join(m).is_file()) {
+                    package_root = Some(dir.to_path_buf());
+                    break;
+                }
+                if dir.join(".git").exists() {
+                    break;
+                }
+            }
+        }
         return Some(match package_root {
             Some(root) => BundleSource {
                 arg_index,
@@ -354,7 +381,7 @@ struct Walker<'a> {
 
 impl Walker<'_> {
     fn walk(&mut self, dir: &Path, prefix: &str) -> Result<(), PinError> {
-        let canonical = fs::canonicalize(dir).map_err(io_err(dir))?;
+        let canonical = sace_host::canonical_plain(dir).map_err(io_err(dir))?;
         if self.ancestry.contains(&canonical) {
             return Ok(());
         }
@@ -833,7 +860,7 @@ mod tests {
             assert!(out.status.success(), "mklink /J failed: {out:?}");
         }
         #[cfg(unix)]
-        std::os::unix::fs::symlink(target, link).unwrap();
+        sace_host::link_any(target, link).unwrap();
     }
 
     #[test]
@@ -888,6 +915,42 @@ mod tests {
             assert!(matches!(err, PinError::TooLarge { .. }), "{err}");
             assert!(err.to_string().contains("--no-pin"));
         }
+    }
+
+    #[test]
+    fn m11_locate_bundle_walks_deep_ancestors_and_skips_flag_values() {
+        let dir = test_dir("m11-deep-and-flags");
+        let pkg = dir.join("adapters/ts");
+        write(&pkg.join("package.json"), r#"{"type":"module"}"#);
+        let deep_entry = pkg.join("dist/esm/cli/index.js");
+        write(&deep_entry, "export {};\n");
+        let hooks = dir.join("hooks.mjs");
+        write(&hooks, "export async function resolve() {}\n");
+
+        // 3+ levels below package.json + `--loader ./hooks.mjs` before the entry script.
+        let command = s(&[
+            "node",
+            "--loader",
+            &hooks.to_string_lossy(),
+            &deep_entry.to_string_lossy(),
+        ]);
+        let found = locate_bundle(&command).unwrap();
+        assert_eq!(found.arg_index, 3, "must skip `--loader <file>` value");
+        assert_eq!(found.kind, BundleKind::Package);
+        assert_eq!(found.root, absolute(&pkg));
+        assert_eq!(found.entry, absolute(&deep_entry));
+
+        // Standalone script inside a git repo without a manifest stops at `.git`.
+        let git_repo = dir.join("standalone-repo");
+        fs::create_dir_all(git_repo.join(".git")).unwrap();
+        write(&dir.join("package.json"), r#"{"name":"unrelated-parent"}"#);
+        let standalone = git_repo.join("scripts/sub/adapter.py");
+        write(&standalone, "print(1)\n");
+        let standalone_cmd = s(&["python", "-W", "ignore", &standalone.to_string_lossy()]);
+        let found = locate_bundle(&standalone_cmd).unwrap();
+        assert_eq!(found.arg_index, 3);
+        assert_eq!(found.kind, BundleKind::File);
+        assert_eq!(found.root, absolute(&standalone));
     }
 }
 
@@ -1100,4 +1163,34 @@ mod registry_pinning {
         assert!(entry.pins.is_empty());
         assert!(!pins_root(&data).exists());
     }
+}
+
+/// Interpreter flags that consume the immediately following argv element as a value (#222 M11).
+fn interpreter_flag_takes_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--loader"
+            | "--experimental-loader"
+            | "--import"
+            | "-r"
+            | "--require"
+            | "--env-file"
+            | "--env-file-if-exists"
+            | "--conditions"
+            | "-C"
+            | "--config"
+            | "-c"
+            | "--tsconfig"
+            | "-e"
+            | "--eval"
+            | "-p"
+            | "--print"
+            | "-m"
+            | "-W"
+            | "-X"
+            | "-d"
+            | "--max-old-space-size"
+            | "--redirect-warnings"
+            | "--title"
+    )
 }

@@ -190,7 +190,7 @@ fn tree(dir: &Path) -> BTreeMap<String, Entry> {
 
 /// Both paths exist and name the same directory (macOS `/var` vs `/private/var` aside).
 fn same_path(a: &Path, b: &Path) -> bool {
-    match (fs::canonicalize(a), fs::canonicalize(b)) {
+    match (sace_host::canonical_plain(a), sace_host::canonical_plain(b)) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
@@ -235,7 +235,7 @@ impl Fixture {
             .join(format!("{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
-        let base = fs::canonicalize(&base).unwrap();
+        let base = sace_host::canonical_plain(&base).unwrap();
         let repo = base.join("repo");
         let mut symbols = BTreeMap::new();
         let mut containers = BTreeMap::new();
@@ -471,8 +471,8 @@ fn concurrent_runs_on_slot_0_and_slot_1_stay_isolated() {
     assert!(same_path(&wa, &slot0), "slot-0 ran in {}", wa.display());
     assert!(same_path(&wb, &slot1), "slot-1 ran in {}", wb.display());
     let (ca, cb) = (
-        fs::canonicalize(&wa).unwrap(),
-        fs::canonicalize(&wb).unwrap(),
+        sace_host::canonical_plain(&wa).unwrap(),
+        sace_host::canonical_plain(&wb).unwrap(),
     );
     assert!(
         !ca.starts_with(&cb) && !cb.starts_with(&ca),
@@ -506,9 +506,9 @@ fn delta_copies_prebuilt_outputs_of_an_untouched_package() {
         "adapters/ts/dist/lib/dependency.js",
         "dependency\n",
     );
-    std::os::unix::fs::symlink(
-        "../../../src/keep.mock",
-        fx.repo.join("adapters/ts/dist/escape"),
+    sace_host::link_any(
+        Path::new("../../../src/keep.mock"),
+        &fx.repo.join("adapters/ts/dist/escape"),
     )
     .unwrap();
     let before = tree(&fx.repo);
@@ -546,7 +546,7 @@ fn delta_drops_prebuilt_outputs_when_the_package_is_touched() {
     put(&fx.repo, "adapters/ts/package.json", "{}\n");
     put(&fx.repo, "adapters/ts/dist/index.js", "prebuilt\n");
     put(&fx.repo, "adapters/ts/shared/bundle.js", "shared\n");
-    std::os::unix::fs::symlink("shared", fx.repo.join("adapters/ts/build")).unwrap();
+    sace_host::link_any(Path::new("shared"), &fx.repo.join("adapters/ts/build")).unwrap();
     let before = tree(&fx.repo);
     let slot = fx.slot(0);
     let mut params = json!({

@@ -389,7 +389,7 @@ mod tests {
         fs::create_dir_all(&cellar).unwrap();
         fs::create_dir_all(&bin).unwrap();
         fs::write(cellar.join("node"), "#!/bin/sh\n").unwrap();
-        std::os::unix::fs::symlink(cellar.join("node"), bin.join("node")).unwrap();
+        sace_host::link_any(&cellar.join("node"), &bin.join("node")).unwrap();
         let path = std::env::join_paths([bin.as_path()]).unwrap();
         let found = program_in(&root.join("sace-bin"), "node", &path).unwrap();
         assert_eq!(found, bin.join("node"));

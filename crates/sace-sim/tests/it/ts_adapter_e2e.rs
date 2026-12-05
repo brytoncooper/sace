@@ -453,7 +453,7 @@ mod angular_bridge {
         let dir = std::env::temp_dir().join(format!("sace_ng_{tag}_{}", crate::unique_suffix()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        fs::canonicalize(&dir).unwrap()
+        sace_host::canonical_plain(&dir).unwrap()
     }
 
     fn tagged(id: &str, language: &str, container: &str, body: &str) -> SymbolVersion {

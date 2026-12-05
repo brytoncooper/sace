@@ -166,10 +166,12 @@ pub struct TestSuite {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct SandboxSection {
     /// Host directories the `run_tests` sandbox links instead of rebuilding (installed
-    /// dependencies, virtualenvs). The sandbox already links every untouched directory, so
-    /// these are a readiness contract: `doctor --runtime` and `repo config check` report the ones
-    /// missing from the host checkout.
+    /// dependencies, virtualenvs, or prebuilt outputs that would otherwise be isolated).
     pub reuse: Vec<String>,
+    /// Extra repo-relative directories (or single-segment directory names) the `run_tests`
+    /// sandbox isolates from `repo_root` in addition to the default build-output directories.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub isolate: Vec<String>,
 }
 
 /// `[bridges.git]`: defaults for `git pull` / `git status` (each field falls back to the
@@ -1329,6 +1331,18 @@ mod policy_parser {
             check_required_policy_strings(&key, "patterns", &rule.patterns, false, issues);
             check_policy_strings(&format!("{key}.exclude"), &rule.exclude, true, issues);
         }
+        if policy.max_container_lines == Some(0) {
+            issues.push(ConfigIssue::new(
+                "policy.max_container_lines",
+                "must be at least 1",
+            ));
+        }
+        if policy.max_symbol_lines == Some(0) {
+            issues.push(ConfigIssue::new(
+                "policy.max_symbol_lines",
+                "must be at least 1",
+            ));
+        }
         policy
     }
 
@@ -1336,6 +1350,7 @@ mod policy_parser {
         match value {
             Value::String(value) => serde_json::Value::String(value),
             Value::Bool(value) => serde_json::Value::Bool(value),
+            Value::Integer(value) => serde_json::Value::Number(value.into()),
             Value::Array(items) => {
                 serde_json::Value::Array(items.into_iter().map(config_json).collect())
             }
@@ -1628,7 +1643,8 @@ fn parse_repo_config(
     if let Some(sandbox) = top.table("sandbox", issues) {
         let mut f = Fields::new("sandbox".into(), sandbox);
         config.sandbox.reuse = f.paths("reuse", issues);
-        f.finish(&["reuse"], issues);
+        config.sandbox.isolate = f.paths("isolate", issues);
+        f.finish(&["reuse", "isolate"], issues);
     }
     if let Some(bridges) = top.table("bridges", issues) {
         config.git = bridges_section(bridges, issues);
@@ -1743,8 +1759,8 @@ pub fn run_hosted_pull(
             repo.display()
         ));
     };
-    let backs_run_tests = std::fs::canonicalize(root)
-        .is_ok_and(|root| std::fs::canonicalize(repo).is_ok_and(|pulled| pulled == root));
+    let backs_run_tests = sace_host::canonical_plain(root)
+        .is_ok_and(|root| sace_host::canonical_plain(repo).is_ok_and(|pulled| pulled == root));
     if !backs_run_tests {
         return Err(format!(
             "repo `{}` is not this server's registered repo_root `{}`; \

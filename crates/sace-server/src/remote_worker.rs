@@ -159,13 +159,9 @@ async fn exchange(
     let stream = tokio::net::TcpStream::connect(authority.as_str())
         .await
         .map_err(|e| format!("connect: {e}"))?;
-    let (mut sender, connection) =
-        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
-            .await
-            .map_err(|e| format!("handshake: {e}"))?;
-    tokio::spawn(async move {
-        connection.await.ok();
-    });
+    let mut sender = crate::http_client::handshake_http1(stream)
+        .await
+        .map_err(|e| format!("handshake: {e}"))?;
     let request = http::Request::builder()
         .method(method)
         .uri(path)

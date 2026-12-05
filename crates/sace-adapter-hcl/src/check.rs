@@ -25,9 +25,8 @@ use sace_model::{Diagnostic, EdgeKind, Snapshot, SymbolId, SymbolVersion};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitStatus;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Prefix of the `Unresolved` baseline edge (`hcl-unresolved:var.region`) an importer records for
@@ -1618,18 +1617,9 @@ fn parse_validate_json(out: &str) -> Option<Vec<ToolDiag>> {
     )
 }
 
-static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn scratch_dir() -> io::Result<PathBuf> {
-    let dir = std::env::temp_dir().join(format!(
-        "sace-hcl-validate-{}-{}",
-        std::process::id(),
-        SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    if dir.exists() {
-        fs::remove_dir_all(&dir)?;
-    }
-    fs::create_dir_all(dir.join("module"))?;
+fn scratch_dir() -> io::Result<sace_host::ScratchDir> {
+    let dir = sace_host::ScratchDir::new("sace-hcl-validate")?;
+    fs::create_dir_all(dir.path().join("module"))?;
     Ok(dir)
 }
 
@@ -1687,11 +1677,7 @@ fn run_hook(
 ) -> Vec<Diagnostic> {
     let projected = project(files);
     let outcome = match scratch_dir() {
-        Ok(scratch) => {
-            let outcome = run_hook_in(hook, &projected, &scratch, fallback);
-            let _ = fs::remove_dir_all(&scratch);
-            outcome
-        }
+        Ok(scratch) => run_hook_in(hook, &projected, scratch.path(), fallback),
         Err(e) => HookOutcome::Unavailable(format!("could not create a scratch directory: {e}")),
     };
     match outcome {
@@ -1813,14 +1799,14 @@ mod tests {
         let result = run_cmd(
             "sh",
             &["-c", "(sleep 1; touch leaked) & echo ready > started; wait"],
-            &scratch,
-            &scratch,
+            scratch.path(),
+            scratch.path(),
             400,
         );
-        let started = scratch.join("started").is_file();
+        let started = scratch.path().join("started").is_file();
         std::thread::sleep(Duration::from_secs(1));
-        let leaked = scratch.join("leaked").exists();
-        std::fs::remove_dir_all(scratch).expect("remove scratch directory");
+        let leaked = scratch.path().join("leaked").exists();
+        drop(scratch);
         assert_eq!(
             result.expect_err("validator should time out").kind(),
             io::ErrorKind::TimedOut

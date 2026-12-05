@@ -603,6 +603,12 @@ macro_rules! __object_store_methods {
                         Ok(None)
                     }
 
+                    /// All Git commit SHAs recorded for `commit_id` in `git_commits` (sorted).
+                    /// Used by fail-closed surgical export (#307) to verify `HEAD` matches `base_ref`.
+                    fn git_shas_for_commit(&self, _commit_id: &str) -> Result<Vec<String>, StoreError> {
+                        Ok(Vec::new())
+                    }
+
                     /// The `(git_sha, commit_id)` cursor last recorded for `ref_name` by
                     /// [`Self::record_git_ref_cursor`]. Default: nothing recorded.
                     fn get_git_ref_cursor(
@@ -1071,6 +1077,15 @@ impl ObjectStore for MemoryStore {
         self.git_ref_cursors
             .insert(ref_name.to_string(), (sha, commit_id.to_string()));
         Ok(())
+    }
+
+    fn git_shas_for_commit(&self, commit_id: &str) -> Result<Vec<String>, StoreError> {
+        Ok(self
+            .git_shas
+            .iter()
+            .filter(|(_, cid)| cid.as_str() == commit_id)
+            .map(|(sha, _)| sha.clone())
+            .collect())
     }
 
     fn get_git_ref_cursor(&self, ref_name: &str) -> Result<Option<(String, CommitId)>, StoreError> {

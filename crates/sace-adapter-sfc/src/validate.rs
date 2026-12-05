@@ -214,39 +214,6 @@ struct ValidationFile {
     map: Vec<SymbolMapEntry>,
 }
 
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> io::Result<Self> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-
-        let root = sace_host::canonical_plain(&std::env::temp_dir())?;
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-
-        loop {
-            let index = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = root.join(format!("sace-sfc-{}-{index}", std::process::id()));
-            match builder.create(&path) {
-                Ok(()) => return Ok(Self(path)),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
-            }
-        }
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 fn copy_support_files(source: &Path, target: &Path) -> io::Result<()> {
     for entry in fs::read_dir(source)? {
         let entry = entry?;
@@ -436,14 +403,14 @@ fn external_diagnostics(
     if checkers.is_empty() {
         return Ok(Vec::new());
     }
-    let scratch = Scratch::new()?;
-    let project = scratch.0.join("project");
+    let scratch = sace_host::ScratchDir::new("sace-sfc")?;
+    let project = scratch.path().join("project");
     stage_project(&root, &project, files)?;
 
     let mut diagnostics = Vec::new();
     for ((checker, workdir), executable) in checkers {
         let (status, output) =
-            run_checker(checker, &executable, &project.join(workdir), &scratch.0)?;
+            run_checker(checker, &executable, &project.join(workdir), scratch.path())?;
         let mut parsed = false;
         for issue in output.lines().filter_map(|line| checker.parse(line)) {
             parsed = true;
@@ -783,25 +750,27 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn checker_shim_runs_from_the_project_overlay() {
-        use super::{Scratch, find_checker, run_checker};
+        use super::{find_checker, run_checker};
         use std::fs;
 
-        let repo = Scratch::new().expect("scratch repo");
-        let binaries = repo.0.join("node_modules/.bin");
+        let repo = sace_host::ScratchDir::new("sace-sfc").expect("scratch repo");
+        let binaries = repo.path().join("node_modules/.bin");
         fs::create_dir_all(&binaries).expect("checker bin directory");
         fs::write(
             binaries.join("vue-tsc.cmd"),
             "@echo off\r\nif not exist marker exit /b 2\r\necho checked\r\n",
         )
         .expect("write fake checker shim");
-        let executable = find_checker(&repo.0, &repo.0, Checker::Vue).expect("resolve shim");
-        let scratch = Scratch::new().expect("scratch workspace");
-        let workdir = scratch.0.join("project");
+        let executable =
+            find_checker(repo.path(), repo.path(), Checker::Vue).expect("resolve shim");
+        let scratch = sace_host::ScratchDir::new("sace-sfc").expect("scratch workspace");
+        let workdir = scratch.path().join("project");
         fs::create_dir(&workdir).expect("create project directory");
         fs::write(workdir.join("marker"), "").expect("write marker");
-        let verbatim = fs::canonicalize(&workdir).expect("canonical working directory");
+        let canonical = sace_host::canonical_plain(&workdir).expect("canonical working directory");
+        let verbatim = std::path::PathBuf::from(format!(r"\\?\{}", canonical.display()));
         let (status, output) =
-            run_checker(Checker::Vue, &executable, &verbatim, &scratch.0).expect("run checker");
+            run_checker(Checker::Vue, &executable, &verbatim, scratch.path()).expect("run checker");
         assert!(status.success(), "{status}: {output}");
         assert_eq!(output.trim(), "checked");
     }
@@ -951,16 +920,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn projects_overlay_for_three_checkers_and_filters_unscoped_diagnostics() {
-        use super::{Scratch, ValidationFile, external_diagnostics};
+        use super::{ValidationFile, external_diagnostics};
         use std::collections::{BTreeMap, BTreeSet};
         use std::fs;
         use std::os::unix::fs::PermissionsExt;
 
-        let repo = Scratch::new().expect("scratch repo");
-        let binaries = repo.0.join("node_modules/.bin");
+        let repo = sace_host::ScratchDir::new("sace-sfc").expect("scratch repo");
+        let binaries = repo.path().join("node_modules/.bin");
         fs::create_dir_all(&binaries).expect("checker bin directory");
-        fs::write(repo.0.join("package.json"), "stale package").expect("checkout package");
-        fs::write(repo.0.join("config.ts"), "export default {};\n").expect("support file");
+        fs::write(repo.path().join("package.json"), "stale package").expect("checkout package");
+        fs::write(repo.path().join("config.ts"), "export default {};\n").expect("support file");
         let mut files = BTreeMap::new();
         let mut paths = BTreeSet::new();
         let mut ids = BTreeSet::new();
@@ -982,7 +951,7 @@ mod tests {
             ),
         ];
         for (path, checker, output) in cases {
-            fs::write(repo.0.join(path), "stale source").expect("checkout component");
+            fs::write(repo.path().join(path), "stale source").expect("checkout component");
             let runner = binaries.join(checker.executable());
             fs::write(
                 &runner,
@@ -1025,7 +994,7 @@ mod tests {
                 map: Vec::new(),
             },
         );
-        let findings = external_diagnostics(&repo.0, &files, &paths, &ids)
+        let findings = external_diagnostics(repo.path(), &files, &paths, &ids)
             .expect("checker scratch projection works");
         assert_eq!(findings.len(), 3, "{findings:?}");
         for finding in findings {
@@ -1034,7 +1003,7 @@ mod tests {
             assert!(ids.contains(&finding.symbol_id));
         }
         assert_eq!(
-            fs::read_to_string(repo.0.join("App.vue")).expect("checkout source"),
+            fs::read_to_string(repo.path().join("App.vue")).expect("checkout source"),
             "stale source"
         );
     }

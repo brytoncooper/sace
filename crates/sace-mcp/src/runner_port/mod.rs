@@ -1201,10 +1201,36 @@ mod tests {
         );
         fs::write(
             root.join("jest.config.js"),
+            "module.exports = { preset: 'ts-jest', testEnvironment: 'node' }",
+        )
+        .unwrap();
+        assert!(
+            run("jest").tests.is_some(),
+            "standard jest preset config must narrow without explicit suite match globs (#222 M3)"
+        );
+        fs::write(
+            root.join("jest.config.js"),
             "module.exports = { testMatch: ['qa/**'] }",
         )
         .unwrap();
         assert!(run("jest").note.unwrap().contains("change test discovery"));
+        let pw_plan = ImpactTestPlan {
+            tests: vec![test("tests/login.spec.ts", "node", "logs in")],
+            ..ImpactTestPlan::default()
+        };
+        let run_pw = || apply_in_suite(spec("playwright", &["test"]), &pw_plan, Some(root), None).1;
+        let pw_cfg = root.join("playwright.config.ts");
+        fs::write(
+            &pw_cfg,
+            "export default { testDir: './tests', use: { baseURL: 'http://localhost:3000' }, projects: [{ name: 'chromium' }] };",
+        )
+        .unwrap();
+        assert!(
+            run_pw().tests.is_some(),
+            "standard playwright.config.ts must narrow without explicit suite match globs (#222 M3)"
+        );
+        fs::write(&pw_cfg, "export default { testMatch: /.*\\.e2e\\.ts/ };").unwrap();
+        assert!(run_pw().note.unwrap().contains("change test discovery"));
         fs::write(
             root.join("pytest.ini"),
             "[pytest]\npython_files = specs_*.py",

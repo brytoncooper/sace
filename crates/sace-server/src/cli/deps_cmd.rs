@@ -44,7 +44,7 @@ fn manager(name: &str) -> Result<PackageManager> {
 /// [--message msg] [--url u] [--token t] [--ca pem] [--json]`. Every package spec is validated
 /// here with the server's own rules (no flags, no shell metacharacters) before anything is sent.
 pub(super) fn parse(args: &[String]) -> Result<DepsArgs<'_>> {
-    let mut values = vec!["manager", "repo", "branch", "message"];
+    let mut values = vec!["manager", "repo", "branch", "message", "package", "dir"];
     values.extend(REMOTE_VALUES);
     let options = Options::parse(args, &["dev", "json"], &values, 1 + MAX_PACKAGES)?;
     let (verb, packages) = options
@@ -58,6 +58,8 @@ pub(super) fn parse(args: &[String]) -> Result<DepsArgs<'_>> {
         manager: options.value("manager").map(manager).transpose()?,
         branch: options.value("branch").map(str::to_string),
         message: options.value("message").map(str::to_string),
+        package: options.value("package").map(str::to_string),
+        dir: options.value("dir").map(str::to_string),
     };
     validate_request(&request)?;
     let repo = options.value("repo");

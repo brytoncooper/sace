@@ -4,8 +4,8 @@ use axum::Router;
 use axum::body::Body;
 use http::{Request, Response, StatusCode};
 use sace_server::auth::AgentClaims;
-use sace_server::mcp_http::{self, McpBackend, McpEnv, McpSessionSeen};
 use sace_server::registry::{RegistryConfig, RepoRegistry};
+use sace_server::sgp_http::{self, SgpBackend, SgpEnv, SgpSessionSeen};
 use sace_server::{AppState, ServerConfig, auth, metrics};
 use serde_json::json;
 use std::fs;
@@ -106,7 +106,7 @@ impl Fixture {
             entered,
         };
         (
-            mcp_http::router::<GatedEnv>().with_state(env),
+            sgp_http::router::<GatedEnv>().with_state(env),
             token,
             gate,
             held,
@@ -146,12 +146,12 @@ struct GatedEnv {
     entered: mpsc::Sender<()>,
 }
 
-impl McpEnv for GatedEnv {
+impl SgpEnv for GatedEnv {
     fn authenticate(&self, bearer_token: &str) -> Option<AgentClaims> {
         self.inner.authenticate(bearer_token)
     }
 
-    fn repo_backend(&self, repo_id: &str) -> Option<Arc<dyn McpBackend>> {
+    fn repo_backend(&self, repo_id: &str) -> Option<Arc<dyn SgpBackend>> {
         if repo_id == "repo-a" {
             let _ = self.entered.send(());
             self.gate.wait();
@@ -163,8 +163,8 @@ impl McpEnv for GatedEnv {
         self.inner.now_ms()
     }
 
-    fn record_mcp_session(&self, seen: &McpSessionSeen<'_>) {
-        self.inner.record_mcp_session(seen);
+    fn record_sgp_session(&self, seen: &SgpSessionSeen<'_>) {
+        self.inner.record_sgp_session(seen);
     }
 }
 
@@ -207,19 +207,15 @@ fn concurrent_cold_open_reuses_handle_without_starting_adapters() {
 }
 
 async fn initialize(router: Router, repo: &str, token: &str) -> Response<Body> {
-    let message = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": { "protocolVersion": "2025-03-26", "capabilities": {} },
+    let body = json!({
+        "steps": [{ "op": "head" }],
     });
     router
         .oneshot(
-            Request::post(format!("/v1/repos/{repo}/mcp"))
-                .header("authorization", format!("Bearer {token}"))
-                .header("accept", "application/json")
+            Request::post(format!("/v1/repos/{repo}/sgp"))
                 .header("content-type", "application/json")
-                .body(Body::from(message.to_string()))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(body.to_string()))
                 .unwrap(),
         )
         .await

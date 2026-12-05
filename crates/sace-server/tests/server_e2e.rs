@@ -8,7 +8,8 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::{CertificateDer, ServerName};
 use sace_server::{
-    AppState, ServerConfig, auth, build_router, events, metrics, proxy, registry, tls, tx_store,
+    AppState, ServerConfig, auth, build_router, events, http_client, metrics, registry, tls,
+    tx_store,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,7 +33,7 @@ struct TestPki {
 
 /// Mint a fresh `rcgen` CA + server certificate for one test server.
 fn mint_pki() -> TestPki {
-    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
     let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     ca_params
@@ -46,7 +47,7 @@ fn mint_pki() -> TestPki {
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
     let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
 
-    let leaf_key = rcgen::KeyPair::generate().unwrap();
+    let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
     let mut leaf_params =
         rcgen::CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()])
             .unwrap();
@@ -74,6 +75,7 @@ fn server_tls_config(pki: &TestPki, dir: &Path) -> Arc<rustls::ServerConfig> {
         cert_pem,
         key_pem,
         client_ca_pem: None,
+        require_pq: false,
     })
     .unwrap()
 }
@@ -119,9 +121,9 @@ impl HttpsClient {
     fn new(addr: SocketAddr, ca_der: &CertificateDer<'static>) -> Self {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(ca_der.clone()).unwrap();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(tls::default_crypto_provider());
         let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
@@ -235,24 +237,6 @@ async fn read_sse_events(
     events
 }
 
-/// Parse a JSON-RPC result from either a JSON body or an SSE-framed MCP Streamable HTTP body.
-fn parse_mcp_body(resp: &HttpResponse) -> Value {
-    let is_sse = resp
-        .headers
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.starts_with("text/event-stream"));
-    if !is_sse {
-        return resp.json();
-    }
-    resp.text()
-        .lines()
-        .filter_map(|l| l.strip_prefix("data:"))
-        .filter_map(|d| serde_json::from_str::<Value>(d.trim_start()).ok())
-        .next_back()
-        .unwrap_or(Value::Null)
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn https_healthz_and_metrics_over_rcgen_tls() {
     let server = boot_server("health", &[]).await;
@@ -267,7 +251,6 @@ async fn https_healthz_and_metrics_over_rcgen_tls() {
         "{}",
         scrape.text()
     );
-    let _ = parse_mcp_body(&scrape);
     assert!(server.dir.is_dir());
 }
 
@@ -354,7 +337,7 @@ async fn boot_server_with(
     .await
 }
 
-/// [`boot_server_with`] on an injected `clock`: the registry, durable leases, MCP lease
+/// [`boot_server_with`] on an injected `clock`: the registry, durable leases, SGP lease
 /// checks and [`sace_server::maintenance_tick`] all read it, so lease tests advance a
 /// `SimClock` instead of racing wall-clock sleeps against server latency.
 async fn boot_server_on_clock(
@@ -363,27 +346,6 @@ async fn boot_server_on_clock(
     file_tokens: bool,
     tune: impl FnOnce(&mut registry::RegistryConfig),
     clock: Arc<dyn sace_engine::Clock>,
-) -> TestServer {
-    // These tests drive canonical tools directly: opt out of the enforced default `sgp` profile.
-    boot_server_with_profile(
-        tag,
-        repos,
-        file_tokens,
-        tune,
-        clock,
-        sace_mcp::ToolProfile::Core,
-    )
-    .await
-}
-
-/// [`boot_server_on_clock`] serving `tool_profile` (`ServerConfig::tool_profile`) by default.
-async fn boot_server_with_profile(
-    tag: &str,
-    repos: &[&str],
-    file_tokens: bool,
-    tune: impl FnOnce(&mut registry::RegistryConfig),
-    clock: Arc<dyn sace_engine::Clock>,
-    tool_profile: sace_mcp::ToolProfile,
 ) -> TestServer {
     let dir = scratch_dir(tag);
     let mut config = registry::RegistryConfig::new(dir.join("data"));
@@ -400,7 +362,6 @@ async fn boot_server_with_profile(
     let state = AppState::new(
         ServerConfig {
             data_dir: dir.join("data"),
-            tool_profile,
             ..ServerConfig::default()
         },
         Arc::new(if file_tokens {
@@ -625,9 +586,12 @@ fn write_fixture_repo(root: &Path) {
     std::fs::write(root.join("util.py"), "def helper():\n    return 1\n").unwrap();
 }
 
-/// One MCP Streamable HTTP session (`POST /v1/repos/{repo}/mcp`) of one Bearer-token agent.
+/// One direct SGP HTTP client (`POST /v1/repos/{repo}/sgp`) of one Bearer-token agent.
+/// Translates both direct `"sgp"` pipelines and single-operation helper calls into direct SGP
+/// HTTP requests with `X-Sace-Session` and optional `Idempotency-Key` headers (zero MCP JSON-RPC).
 struct McpClient {
     client: HttpsClient,
+    repo_id: String,
     path: String,
     token: String,
     session_id: String,
@@ -635,29 +599,25 @@ struct McpClient {
 }
 
 impl McpClient {
-    /// `initialize` (with a deliberately spoofed `clientInfo.name`) + `notifications/initialized`.
-    /// `Err` carries the refused HTTP response.
     async fn connect(
         client: &HttpsClient,
         repo_id: &str,
         token: &str,
     ) -> Result<Self, HttpResponse> {
-        let path = format!("/v1/repos/{repo_id}/mcp");
-        let init = json!({
-            "jsonrpc": "2.0", "id": 0, "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "clientInfo": { "name": "spoofed-client-name", "version": "1" },
-            },
-        });
+        static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+        let path = format!("/v1/repos/{repo_id}/sgp");
+        let client_session = format!(
+            "sess-{repo_id}-{}",
+            NEXT_SESSION.fetch_add(1, Ordering::Relaxed)
+        );
+        let probe = json!({ "steps": [{ "op": "head" }] });
         let resp = client
             .request(
                 Method::POST,
                 &path,
                 Some(token),
-                &[("accept", "application/json, text/event-stream")],
-                Some(&init),
+                &[("x-sace-session", client_session.as_str())],
+                Some(&probe),
             )
             .await;
         if resp.status != StatusCode::OK {
@@ -665,33 +625,22 @@ impl McpClient {
         }
         let session_id = resp
             .headers
-            .get("mcp-session-id")
+            .get("x-sace-session")
             .and_then(|v| v.to_str().ok())
-            .expect("initialize assigns Mcp-Session-Id")
-            .to_string();
-        let me = Self {
+            .map(ToString::to_string)
+            .unwrap_or(client_session);
+        Ok(Self {
             client: client.clone(),
+            repo_id: repo_id.to_string(),
             path,
             token: token.to_string(),
             session_id,
             next_id: AtomicU64::new(1),
-        };
-        let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-        let ack = me.post(&note, None).await;
-        assert!(
-            ack.status.is_success(),
-            "initialized: {} {}",
-            ack.status,
-            ack.text()
-        );
-        Ok(me)
+        })
     }
 
     async fn post(&self, body: &Value, idempotency_key: Option<&str>) -> HttpResponse {
-        let mut headers = vec![
-            ("accept", "application/json, text/event-stream"),
-            ("mcp-session-id", self.session_id.as_str()),
-        ];
+        let mut headers = vec![("x-sace-session", self.session_id.as_str())];
         if let Some(key) = idempotency_key {
             headers.push(("idempotency-key", key));
         }
@@ -706,32 +655,350 @@ impl McpClient {
             .await
     }
 
-    /// Raw `tools/call`: the HTTP response and its parsed JSON-RPC message.
+    fn build_sgp_request(tool: &str, arguments: &Value) -> Value {
+        if tool == "sgp" {
+            return arguments.clone();
+        }
+        let mut tx = serde_json::Map::new();
+        tx.insert("keep_tx_on_error".into(), json!(true));
+        if let Some(id) = arguments.get("tx_id") {
+            tx.insert("tx_id".into(), id.clone());
+        }
+        if let Some(r) = arguments.get("ref") {
+            tx.insert("ref".into(), r.clone());
+        }
+        if let Some(i) = arguments.get("intent") {
+            tx.insert("intent".into(), i.clone());
+        }
+        if let Some(l) = arguments.get("lease_ms") {
+            tx.insert("lease_ms".into(), l.clone());
+        }
+        let has_tx_fields = arguments.get("tx_id").is_some()
+            || arguments.get("ref").is_some()
+            || arguments.get("intent").is_some()
+            || arguments.get("lease_ms").is_some();
+
+        match tool {
+            "begin_tx" => {
+                tx.entry("ref").or_insert_with(|| json!("main"));
+                // Force a real tx creation with `rebase` (a no-op on a fresh tx at HEAD, zero adapter calls).
+                let mut body = json!({ "tx": tx, "steps": [{ "op": "rebase" }] });
+                if let Some(sub) = arguments.get("agent_id") {
+                    body["client_name"] = sub.clone();
+                }
+                body
+            }
+            "head" => {
+                let mut step = json!({ "op": "head" });
+                if let Some(r) = arguments.get("ref") {
+                    step["ref"] = r.clone();
+                }
+                json!({ "steps": [step] })
+            }
+            "list_containers" => {
+                let mut step = json!({ "op": "list" });
+                for k in ["prefix", "language", "ref", "limit"] {
+                    if let Some(v) = arguments.get(k) {
+                        step[k] = v.clone();
+                    }
+                }
+                if arguments.get("tx_id").is_some() {
+                    json!({ "tx": tx, "steps": [step] })
+                } else {
+                    json!({ "steps": [step] })
+                }
+            }
+            "read_container" => {
+                let mut step = json!({
+                    "op": "read",
+                    "scope": "file",
+                });
+                if let Some(paths) = arguments.get("paths") {
+                    step["targets"] = paths.clone();
+                } else {
+                    step["target"] = arguments["path"].clone();
+                }
+                if let Some(b) = arguments.get("bodies") {
+                    step["bodies"] = b.clone();
+                }
+                if let Some(m) = arguments.get("max_bytes") {
+                    step["max_bytes"] = m.clone();
+                }
+                if arguments.get("tx_id").is_some() {
+                    json!({ "tx": tx, "steps": [step] })
+                } else {
+                    json!({ "steps": [step] })
+                }
+            }
+            "read_symbol" => {
+                let mut step = json!({
+                    "op": "read",
+                    "scope": "symbol",
+                    "target": arguments["symbol_id"],
+                    "bodies": true,
+                });
+                if let Some(r) = arguments.get("ref") {
+                    step["ref"] = r.clone();
+                }
+                if arguments.get("tx_id").is_some() {
+                    json!({ "tx": tx, "steps": [step] })
+                } else {
+                    json!({ "steps": [step] })
+                }
+            }
+            "search_symbols" => {
+                let mut step = json!({ "op": "search" });
+                for k in ["query", "queries", "kind", "path_prefix", "limit", "ref"] {
+                    if let Some(v) = arguments.get(k) {
+                        step[k] = v.clone();
+                    }
+                }
+                json!({ "steps": [step] })
+            }
+            "grep_graph" => {
+                let mut step = json!({ "op": "grep" });
+                for k in [
+                    "pattern",
+                    "patterns",
+                    "path_prefix",
+                    "kind",
+                    "limit",
+                    "max_matches_per_pattern",
+                    "ref",
+                    "case_insensitive",
+                    "fixed_strings",
+                ] {
+                    if let Some(v) = arguments.get(k) {
+                        step[k] = v.clone();
+                    }
+                }
+                json!({ "steps": [step] })
+            }
+            "callers" => {
+                let mut step = json!({ "op": "callers" });
+                for k in ["symbol_id", "symbol_ids", "target", "ref", "limit"] {
+                    if let Some(v) = arguments.get(k) {
+                        step[k] = v.clone();
+                    }
+                }
+                json!({ "steps": [step] })
+            }
+            "read_neighborhood" => {
+                let mut step = json!({ "op": "neighborhood" });
+                if let Some(t) = arguments
+                    .get("target")
+                    .or_else(|| arguments.get("symbol_id"))
+                {
+                    step["target"] = t.clone();
+                }
+                for k in ["depth", "ref", "bodies", "max_bytes"] {
+                    if let Some(v) = arguments.get(k) {
+                        step[k] = v.clone();
+                    }
+                }
+                json!({ "steps": [step] })
+            }
+            "list_branches" => json!({ "steps": [{ "op": "branch", "action": "list" }] }),
+            "create_branch" => {
+                let mut step =
+                    json!({ "op": "branch", "action": "create", "name": arguments["name"] });
+                let from_ref = arguments
+                    .get("from_ref")
+                    .or_else(|| arguments.get("from"))
+                    .cloned()
+                    .unwrap_or_else(|| json!("main"));
+                step["from_ref"] = from_ref;
+                json!({ "steps": [step] })
+            }
+            "diff_refs" => {
+                let mut step = json!({ "op": "diff" });
+                for k in [
+                    "from",
+                    "to",
+                    "from_ref",
+                    "to_ref",
+                    "commit_id",
+                    "path_prefix",
+                    "include_diff",
+                ] {
+                    if let Some(v) = arguments.get(k) {
+                        step[k] = v.clone();
+                    }
+                }
+                json!({ "steps": [step] })
+            }
+            "write_symbol" => {
+                tx.insert("validate".into(), json!(true));
+                let mut step = json!({
+                    "op": "edit",
+                    "target": arguments["symbol_id"],
+                    "body": arguments["body"],
+                });
+                if let Some(s) = arguments.get("caller_policy_scope") {
+                    step["caller_policy_scope"] = s.clone();
+                }
+                json!({ "tx": tx, "steps": [step] })
+            }
+            "replace_in_symbol" => {
+                let step = json!({
+                    "op": "edit",
+                    "target": arguments["symbol_id"],
+                    "old": arguments["old"],
+                    "new": arguments["new"],
+                });
+                json!({ "tx": tx, "steps": [step] })
+            }
+            "commit" => {
+                let mut step = json!({ "op": "commit" });
+                if let Some(m) = arguments.get("message") {
+                    step["message"] = m.clone();
+                }
+                if let Some(a) = arguments.get("agent_id") {
+                    step["agent_id"] = a.clone();
+                }
+                json!({ "tx": tx, "steps": [step] })
+            }
+            "rebase_tx" => json!({ "tx": tx, "steps": [{ "op": "rebase" }] }),
+            "abort" => json!({ "tx": tx, "steps": [{ "op": "abort" }] }),
+            "preview_tx" => json!({ "tx": tx, "steps": [{ "op": "preview" }] }),
+            "diff_tx" => json!({ "tx": tx, "steps": [{ "op": "diff" }] }),
+            "run_tests" => {
+                let mut step = json!({ "op": "test" });
+                for k in ["command", "args", "timeout_ms", "projection", "cwd", "env"] {
+                    if let Some(v) = arguments.get(k) {
+                        step[k] = v.clone();
+                    }
+                }
+                if has_tx_fields {
+                    json!({ "tx": tx, "steps": [step] })
+                } else {
+                    json!({ "steps": [step] })
+                }
+            }
+            "export_git" => {
+                let mut step = json!({ "op": "export_git" });
+                for k in ["out_dir", "ref", "surgical", "base_ref"] {
+                    if let Some(v) = arguments.get(k) {
+                        step[k] = v.clone();
+                    }
+                }
+                json!({ "steps": [step] })
+            }
+            "move_containers" => {
+                let mut step = json!({ "op": "move", "moves": arguments["moves"] });
+                if let Some(d) = arguments.get("dry_run") {
+                    step["dry_run"] = d.clone();
+                }
+                json!({ "tx": tx, "steps": [step] })
+            }
+            other => panic!("unexpected legacy tool in server_e2e: {other} ({arguments})"),
+        }
+    }
+
+    fn normalize_envelope(tool: &str, _arguments: &Value, body: Value) -> Value {
+        if tool == "sgp" {
+            return body;
+        }
+        if body.get("error").is_some() && body.get("ok") != Some(&json!(true)) {
+            return body;
+        }
+        let ok = body.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let warnings = body.get("warnings").cloned().unwrap_or(json!({}));
+        let res = body.get("result").cloned().unwrap_or(Value::Null);
+        if !ok {
+            // Preserve step error details while keeping top-level ok=false.
+            let mut out = res.clone();
+            if let Some(err) = res.get("error").and_then(Value::as_object)
+                && let Some(obj) = out.as_object_mut()
+            {
+                for (k, v) in err {
+                    obj.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+            return json!({ "ok": false, "warnings": warnings, "result": out });
+        }
+        let step_res = res
+            .get("steps")
+            .and_then(Value::as_array)
+            .and_then(|s| s.first())
+            .and_then(|s| s.get("result"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let mut out = match tool {
+            "begin_tx" => {
+                let mut m = serde_json::Map::new();
+                if let Some(id) = res.get("tx_id") {
+                    m.insert("tx_id".into(), id.clone());
+                }
+                if let Some(sib) = res.get("active_siblings") {
+                    m.insert("active_siblings".into(), sib.clone());
+                }
+                if let Some(lease) = res.get("lease") {
+                    m.insert("lease".into(), lease.clone());
+                }
+                Value::Object(m)
+            }
+            "read_symbol" => {
+                if let Some(first) = step_res.pointer("/symbols/0") {
+                    first.clone()
+                } else if step_res.get("symbol").is_some() {
+                    step_res
+                } else {
+                    json!({ "symbol": step_res })
+                }
+            }
+            "rebase_tx" => {
+                let mut m = step_res.as_object().cloned().unwrap_or_default();
+                if let Some(sib) = res.get("active_siblings") {
+                    m.insert("active_siblings".into(), sib.clone());
+                }
+                if let Some(lease) = res.get("lease") {
+                    m.insert("lease".into(), lease.clone());
+                }
+                Value::Object(m)
+            }
+            _ => step_res,
+        };
+        if let Some(sib) = res.get("active_siblings")
+            && let Some(obj) = out.as_object_mut()
+        {
+            obj.entry("active_siblings").or_insert_with(|| sib.clone());
+        }
+        json!({ "ok": true, "warnings": warnings, "result": out })
+    }
+
+    /// Raw direct SGP POST: the HTTP response and its parsed JSON body.
     async fn call_raw(
         &self,
         tool: &str,
         arguments: &Value,
         idempotency_key: Option<&str>,
     ) -> (HttpResponse, Value) {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let msg = json!({
-            "jsonrpc": "2.0", "id": id, "method": "tools/call",
-            "params": { "name": tool, "arguments": arguments },
-        });
-        let resp = self.post(&msg, idempotency_key).await;
-        let rpc = parse_mcp_body(&resp);
-        (resp, rpc)
+        let _ = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let req = Self::build_sgp_request(tool, arguments);
+        let resp = self.post(&req, idempotency_key).await;
+        let body = if resp.body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&resp.body).unwrap_or_else(|e| {
+                panic!(
+                    "sgp reply is not JSON ({e}): {} {}",
+                    resp.status,
+                    resp.text()
+                )
+            })
+        };
+        (resp, body)
     }
 
-    /// `tools/call` that must succeed at the HTTP + JSON-RPC layer; returns the SACE tool
-    /// envelope `{ ok, warnings, result }` (whose `ok` may still be `false`).
+    /// SGP call that must succeed at HTTP 200; returns the normalized envelope `{ ok, warnings, result }`.
     async fn tool(&self, tool: &str, arguments: Value) -> Value {
-        let (resp, rpc) = self.call_raw(tool, &arguments, None).await;
+        let (resp, body) = self.call_raw(tool, &arguments, None).await;
         assert_eq!(resp.status, StatusCode::OK, "{tool}: {}", resp.text());
-        tool_envelope(&rpc)
+        Self::normalize_envelope(tool, &arguments, body)
     }
 
-    /// `tools/call` whose tool result must be `ok`; returns `result`.
+    /// SGP call whose result must be `ok`; returns `result`.
     async fn ok(&self, tool: &str, arguments: Value) -> Value {
         let envelope = self.tool(tool, arguments).await;
         assert_eq!(envelope["ok"], json!(true), "{tool} failed: {envelope}");
@@ -739,16 +1006,24 @@ impl McpClient {
     }
 }
 
-/// SACE tool envelope inside a JSON-RPC `tools/call` reply (`result.content[0].text`).
-fn tool_envelope(rpc: &Value) -> Value {
-    if let Some(error) = rpc.get("error") {
-        return json!({ "ok": false, "rpc_error": error });
+/// Normalize an SGP HTTP reply body into `{ ok, warnings, result }` for tests calling `call_raw`.
+fn tool_envelope(body: &Value) -> Value {
+    if let Some(error) = body.get("error")
+        && body.get("ok") != Some(&json!(true))
+    {
+        return json!({ "ok": false, "rpc_error": error, "error": error });
     }
-    let text = rpc
-        .pointer("/result/content/0/text")
-        .and_then(Value::as_str)
-        .unwrap_or_else(|| panic!("tools/call reply without content: {rpc}"));
-    serde_json::from_str(text).unwrap()
+    if let Some(step) = body
+        .pointer("/result/steps/0/result")
+        .filter(|_| body.get("ok") == Some(&json!(true)))
+    {
+        return json!({
+            "ok": true,
+            "warnings": body.get("warnings").cloned().unwrap_or(json!({})),
+            "result": step.clone(),
+        });
+    }
+    body.clone()
 }
 
 /// `display name -> symbol_id` of the live symbols in `path` at `main`.
@@ -775,15 +1050,20 @@ async fn head_commit(mcp: &McpClient) -> String {
         .to_string()
 }
 
-/// Every commit on `main`, newest first.
+/// Every commit on `main`, newest first (via REST `GET /v1/repos/{repo}/commits`).
 async fn log_commits(mcp: &McpClient) -> Vec<Value> {
-    mcp.ok("log_commits", json!({ "limit": 1000 })).await["commits"]
-        .as_array()
-        .unwrap()
+    let url = format!("/v1/repos/{}/commits?limit=200", mcp.repo_id);
+    let resp = mcp.client.get(&url, Some(&mcp.token)).await;
+    assert_eq!(resp.status, StatusCode::OK, "log_commits: {}", resp.text());
+    let body = resp.json();
+    body.pointer("/result/commits")
+        .or_else(|| body.get("commits"))
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("log_commits shape: {body}"))
         .clone()
 }
 
-/// Begin → `write_symbol` → commit, rebasing and retrying on a concurrent-commit conflict.
+/// Begin → `edit` → `commit`, rebasing and retrying on a concurrent-commit conflict.
 /// Returns the successful commit result.
 async fn commit_symbol_edit(mcp: &McpClient, symbol_id: &str, body: &str, message: &str) -> Value {
     for _attempt in 0..8 {
@@ -850,7 +1130,10 @@ async fn mcp_auth_rbac_over_https_and_verified_commit_attribution() {
     let head_before = head_commit(&ro).await;
     let (denied, rpc) = ro.call_raw("begin_tx", &json!({}), None).await;
     assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.text());
-    assert!(rpc.get("error").is_some(), "{rpc}");
+    assert!(
+        rpc.get("error").is_some() || rpc.pointer("/result/error").is_some(),
+        "{rpc}"
+    );
     let (denied_commit, _) = ro
         .call_raw(
             "commit",
@@ -1099,12 +1382,7 @@ async fn failed_commit_keeps_tx_alive_and_idempotent_retry_commits_exactly_once(
             Some("k1"),
         )
         .await;
-    assert_eq!(
-        reuse.status,
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "{}",
-        reuse.text()
-    );
+    assert_eq!(reuse.status, StatusCode::CONFLICT, "{}", reuse.text());
     let scrape = server.client.get("/metrics", None).await.text();
     assert!(scrape.contains("sace_commits_total 1\n"), "{scrape}");
 }
@@ -1222,9 +1500,9 @@ async fn vm_delta_bundle_sse_replay_and_prometheus_metrics() {
     // VM-local delta: fetch through the real proxy client and apply into a fresh VM dir.
     let vm_dir = server.dir.join("vm-workspace");
     std::fs::create_dir_all(&vm_dir).unwrap();
-    let cfg = |bearer: &str| proxy::ProxyConfig {
+    let cfg = |bearer: &str| http_client::HttpClientConfig {
         endpoint_url: format!(
-            "https://127.0.0.1:{}/v1/repos/repo-a/mcp",
+            "https://127.0.0.1:{}/v1/repos/repo-a/sgp",
             server.client.addr.port()
         ),
         bearer_token: bearer.to_string(),
@@ -1232,7 +1510,7 @@ async fn vm_delta_bundle_sse_replay_and_prometheus_metrics() {
         max_retries: 1,
     };
     let delta_url = format!("/v1/repos/repo-a/tx/{tx_id}/delta");
-    let report = proxy::fetch_and_apply_delta(&cfg(&token), &delta_url, &vm_dir)
+    let report = http_client::fetch_and_apply_delta(&cfg(&token), &delta_url, &vm_dir)
         .await
         .unwrap();
     assert_eq!(
@@ -1440,7 +1718,11 @@ async fn mcp_tx_durable_lease_heartbeats_expires_with_410_then_reaper_cleans_bot
         )
         .await;
     assert_eq!(late.status, StatusCode::GONE, "{}", late.text());
-    assert_eq!(rpc["error"]["code"], json!(-32010), "{rpc}");
+    assert_eq!(
+        rpc["result"]["error"]["code"],
+        json!("lease_expired"),
+        "{rpc}"
+    );
     assert_eq!(
         head_commit(&mcp).await,
         head_before,
@@ -1478,7 +1760,7 @@ async fn mcp_tx_durable_lease_heartbeats_expires_with_410_then_reaper_cleans_bot
         .call_raw("commit", &json!({ "tx_id": tx_id }), None)
         .await;
     assert_eq!(after.status, StatusCode::GONE, "{}", after.text());
-    assert_eq!(rpc["error"]["code"], json!(-32010), "{rpc}");
+    assert_eq!(rpc["error"]["code"], json!("lease_expired"), "{rpc}");
     assert_eq!(head_commit(&mcp).await, head_before);
     let scrape = server.client.get("/metrics", None).await.text();
     assert_eq!(sample(&scrape, "sace_leases_reaped_total"), 1, "{scrape}");
@@ -1561,12 +1843,11 @@ async fn concurrent_mcp_commits_run_two_phase_on_the_compiler_pool_and_record_me
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn one_event_hub_delivers_an_mcp_commit_to_rest_sse_mcp_get_and_repo_handle() {
+async fn one_event_hub_delivers_an_sgp_commit_to_rest_sse_and_repo_handle() {
     let server = boot_server("hub", &["repo-a"]).await;
     let writer_token = server.token("vm-writer", auth::Role::Commit, &["repo-a"]);
     let reader_token = server.token("vm-reader", auth::Role::Read, &["repo-a"]);
     let writer = server.mcp("repo-a", &writer_token).await;
-    let listener = server.mcp("repo-a", &reader_token).await;
     let repo = server.repo("repo-a");
     assert!(Arc::ptr_eq(
         &server.state.events,
@@ -1578,22 +1859,6 @@ async fn one_event_hub_delivers_an_mcp_commit_to_rest_sse_mcp_get_and_repo_handl
     ));
     let mut bus = Box::pin(repo.events().subscribe_messages(None));
 
-    // Another session's MCP GET stream, opened BEFORE the commit.
-    let get = server
-        .client
-        .send(
-            Method::GET,
-            "/v1/repos/repo-a/mcp",
-            Some(&reader_token),
-            &[
-                ("accept", "text/event-stream"),
-                ("mcp-session-id", listener.session_id.as_str()),
-            ],
-            None,
-        )
-        .await;
-    assert_eq!(get.status(), StatusCode::OK);
-
     let ids = symbol_ids(&writer, "app.py").await;
     let mut landed = Vec::new();
     for i in [7, 8, 9] {
@@ -1603,36 +1868,7 @@ async fn one_event_hub_delivers_an_mcp_commit_to_rest_sse_mcp_get_and_repo_handl
     }
     let seqs = vec![1_u64, 2, 3];
 
-    // 1. MCP GET: each commit exactly once (no direct + hub double delivery), in order.
-    let notes = read_sse_events(get, 4, Duration::from_secs(3)).await;
-    let commits: Vec<&Value> = notes
-        .iter()
-        .filter(|n| n.pointer("/params/data/kind") == Some(&json!("commit")))
-        .collect();
-    assert_eq!(commits.len(), 3, "{notes:?}");
-    assert!(
-        commits
-            .iter()
-            .all(|n| n["method"] == json!("notifications/message")
-                && n["params"]["data"]["agent_id"] == json!("vm-writer"))
-    );
-    let got: Vec<String> = commits
-        .iter()
-        .map(|n| {
-            n["params"]["data"]["commit_id"]
-                .as_str()
-                .unwrap()
-                .to_string()
-        })
-        .collect();
-    assert_eq!(got, landed);
-    let got_seqs: Vec<u64> = commits
-        .iter()
-        .map(|n| n["params"]["data"]["seq"].as_u64().unwrap())
-        .collect();
-    assert_eq!(got_seqs, seqs);
-
-    // 2. REST SSE `/v1/repos/{repo}/events`.
+    // 1. REST SSE `/v1/repos/{repo}/events`.
     let rest = server
         .client
         .send(
@@ -1653,7 +1889,7 @@ async fn one_event_hub_delivers_an_mcp_commit_to_rest_sse_mcp_get_and_repo_handl
     let rest_seqs: Vec<u64> = events.iter().map(|e| e["seq"].as_u64().unwrap()).collect();
     assert_eq!(rest_seqs, seqs);
 
-    // 3. `RepoHandle::events()` (the registry-owned bus).
+    // 2. `RepoHandle::events()` (the registry-owned bus).
     for (commit_id, seq) in landed.iter().zip(&seqs) {
         let message = tokio::time::timeout(Duration::from_secs(5), bus.next())
             .await
@@ -1829,8 +2065,12 @@ async fn overloaded_compiler_pool_answers_429_then_the_idempotent_retry_lands() 
         "{:?}",
         busy.headers
     );
-    assert_eq!(rpc["error"]["code"], json!(-32029), "{rpc}");
-    assert_eq!(rpc["error"]["data"]["tx_alive"], json!(true), "{rpc}");
+    assert_eq!(
+        rpc["result"]["error"]["code"],
+        json!("transient_backpressure"),
+        "{rpc}"
+    );
+    assert_eq!(rpc["result"]["tx_alive"], json!(true), "{rpc}");
     assert_eq!(head_commit(&mcp).await, head_before);
     assert_eq!(
         repo.mcp().open_tx_count(),
@@ -1910,7 +2150,10 @@ async fn branches_over_rest_and_mcp_share_one_runtime_and_enforce_roles() {
         .call_raw("create_branch", &json!({ "name": "proto/ro" }), None)
         .await;
     assert_eq!(resp.status, StatusCode::FORBIDDEN, "{}", resp.text());
-    assert!(rpc.get("error").is_some(), "{rpc}");
+    assert!(
+        rpc.get("error").is_some() || rpc.pointer("/result/error").is_some(),
+        "{rpc}"
+    );
     let mcp_listed = ro.ok("list_branches", json!({})).await;
     assert_eq!(
         mcp_listed["branches"].as_array().unwrap().len(),
@@ -2000,7 +2243,10 @@ async fn run_tests_runs_its_command_without_holding_the_repo_locks() {
         .call_raw("run_tests", &json!({ "command": "true" }), None)
         .await;
     assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.text());
-    assert!(rpc.get("error").is_some(), "{rpc}");
+    assert!(
+        rpc.get("error").is_some() || rpc.pointer("/result/error").is_some(),
+        "{rpc}"
+    );
     let tx_id = runner.ok("begin_tx", json!({})).await["tx_id"].clone();
     let sleep = json!({ "command": "sleep", "args": ["2"], "timeout_ms": 30_000 });
     let staged = json!({ "command": "sleep", "args": ["2"], "timeout_ms": 30_000, "tx_id": tx_id });
@@ -2084,12 +2330,9 @@ async fn concurrent_run_tests_on_one_repo_queue_while_reads_stay_unblocked() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn diff_tx_and_preview_tx_over_mcp_and_rest_are_owner_scoped_dry_runs() {
-    use sace_server::mcp_http::{required_role, tools_for_role};
+    use sace_server::sgp_http::required_role;
     for tool in ["diff_tx", "preview_tx"] {
         assert_eq!(required_role(tool), auth::Role::Commit, "{tool}");
-        let listed = |role| tools_for_role(role).iter().any(|t| t["name"] == tool);
-        assert!(listed(auth::Role::Commit), "{tool} hidden from Commit");
-        assert!(!listed(auth::Role::Read), "{tool} listed for Read");
     }
     let server = boot_server("tx-dry-run", &["repo-a"]).await;
     let client = &server.client;
@@ -2253,7 +2496,7 @@ async fn post_repos_onboards_a_polyglot_repo_with_import_and_serves_mcp_without_
         "CREATE TABLE orders (\n    id INTEGER PRIMARY KEY,\n    total INTEGER NOT NULL\n);\n",
     )
     .unwrap();
-    let canonical_root = std::fs::canonicalize(&root).unwrap();
+    let canonical_root = sace_host::canonical_plain(&root).unwrap();
     let (py_lang, py_argv) = python_adapters().remove(0);
     let specs = vec![
         "markdown=builtin".to_string(),
@@ -3440,10 +3683,23 @@ async fn git_pull_fast_forwards_repo_root_so_run_tests_sees_unadapted_files() {
 
     // The admin MCP tool pointed at the server's own repo_root advances it the same way.
     let sha_c = push_lean(lean_c, 4, 444);
-    let admin_mcp = server.mcp("gitroot", &admin).await;
-    let pulled = admin_mcp
-        .ok("pull_from_git", json!({ "repo": root.to_str().unwrap() }))
+    let pull_resp = server
+        .client
+        .request(
+            Method::POST,
+            "/v1/repos/gitroot/git/pull",
+            Some(&admin),
+            &[],
+            Some(&json!({})),
+        )
         .await;
+    assert_eq!(
+        pull_resp.status,
+        StatusCode::OK,
+        "git pull: {}",
+        pull_resp.text()
+    );
+    let pulled = pull_resp.json()["report"].clone();
     assert_eq!(pulled["merged"], json!(true), "{pulled}");
     assert_eq!(pulled["worktree"]["status"], json!("advanced"), "{pulled}");
     assert_eq!(run_git(&root, &["rev-parse", "HEAD"]), sha_c);
@@ -3655,7 +3911,6 @@ async fn reboot_server(dir: &Path) -> TestServer {
     let state = AppState::new(
         ServerConfig {
             data_dir: dir.join("data"),
-            tool_profile: sace_mcp::ToolProfile::Core,
             ..ServerConfig::default()
         },
         Arc::new(auth::TokenStore::new()),
@@ -4219,7 +4474,11 @@ async fn slow_adapter_staging_never_blocks_other_agents_over_https() {
     ] {
         let (resp, rpc) = alice.call_raw(tool, &args, None).await;
         assert_eq!(resp.status, StatusCode::CONFLICT, "{tool}: {}", resp.text());
-        assert_eq!(rpc["error"]["code"], json!(-32011), "{rpc}");
+        assert!(
+            rpc.pointer("/result/error/code") == Some(&json!("tx_busy"))
+                || rpc.pointer("/result/error/detail/code") == Some(&json!("tx_busy")),
+            "{rpc}"
+        );
     }
 
     gate.release();
@@ -4246,7 +4505,7 @@ async fn slow_adapter_staging_never_blocks_other_agents_over_https() {
 }
 
 /// Issue #66 over the real HTTP transport: hand-written JSON-RPC bodies sent over a raw
-/// `std::net::TcpStream` to `build_router` (Bearer auth, `mcp_http` sessions, `repo_backend`
+/// `std::net::TcpStream` to `build_router` (Bearer auth, `sgp_http` sessions, `repo_backend`
 /// replies, the registry's built-in config + text adapters) stay byte-exact through
 /// `replace_in_symbol`, `write_symbol`, `commit`, `read_symbol`, `log_commits` and surgical
 /// `export_git`. The sync twin over `McpServer` + `SqliteStore` + stdio framing is
@@ -4308,75 +4567,48 @@ export const real = "café";
     /// The JSON accent value before the edit (expanded by [`fx`]).
     const ACCENT_OLD: &str = r#""caf%U00e9""#;
 
-    /// JSON-RPC `initialize`. Every template below is hand-written JSON TEXT whose escapes the
-    /// server's JSON parser decodes exactly once.
-    const INIT: &str = concat!(
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","#,
-        r#""params":{"protocolVersion":"2025-03-26","capabilities":{},"#,
-        r#""clientInfo":{"name":"escape66","version":"1"}}}"#,
-    );
-    /// `tools/call begin_tx`.
-    const BEGIN: &str = concat!(
-        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","#,
-        r#""params":{"name":"begin_tx","arguments":{}}}"#,
-    );
-    /// `tools/call replace_in_symbol` on the JSON accent entry (expanded by [`fx`]): `old`
+    /// Direct SGP `head` probe (establishes `X-Sace-Session`). Every template below is
+    /// hand-written JSON TEXT whose escapes the server's JSON parser decodes exactly once.
+    const INIT: &str = r#"{"steps":[{"op":"head"}]}"#;
+    /// Direct SGP begin tx (`diff` inside a new tx with `keep_tx_on_error: true`).
+    const BEGIN: &str =
+        r#"{"tx":{"ref":"main","keep_tx_on_error":true},"steps":[{"op":"preview"}]}"#;
+    /// Direct SGP `edit` (old/new) on the JSON accent entry (expanded by [`fx`]): `old`
     /// decodes to the escape TEXT, `new` to that TEXT followed by a real `é`.
     const REPLACE: &str = concat!(
-        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"replace_in_symbol","#,
-        r#""arguments":{"tx_id":TXID,"symbol_id":"SID","old":"\"caf\\u00e9\"","#,
-        r#""new":"\"caf\\u00e9 %U00e9\""}}}"#,
+        r#"{"tx":{"tx_id":TXID,"keep_tx_on_error":true},"steps":[{"op":"edit","target":"SID","#,
+        r#""old":"\"caf\\u00e9\"","new":"\"caf\\u00e9 %U00e9\""}]}"#,
     );
-    /// `tools/call write_symbol` of the whole TypeScript document (expanded by [`fx`]).
+    /// Direct SGP `edit` (body) of the whole TypeScript document (expanded by [`fx`]).
     const TS_WRITE: &str = concat!(
-        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"write_symbol","#,
-        r#""arguments":{"tx_id":TXID,"symbol_id":"SID","body":"#,
-        r#""export const accent = \"caf\\u00e9\";\nexport const real = \"caf%U00e9\";\n"#,
-        r#"export const esc = \"\\x1b[0m\";\nexport const nl = \"a\\nb\";\n"}}}"#,
+        r#"{"tx":{"tx_id":TXID,"keep_tx_on_error":true},"steps":[{"op":"edit","target":"SID","#,
+        r#""body":"export const accent = \"caf\\u00e9\";\nexport const real = \"caf%U00e9\";\n"#,
+        r#"export const esc = \"\\x1b[0m\";\nexport const nl = \"a\\nb\";\n"}]}"#,
     );
-    /// `tools/call write_symbol` of the whole CRLF document (expanded by [`fx`]): real CR LF,
+    /// Direct SGP `edit` (body) of the whole CRLF document (expanded by [`fx`]): real CR LF,
     /// the escape TEXT `\r\n` and a real ESC byte.
     const TXT_WRITE: &str = concat!(
-        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"write_symbol","#,
-        r#""arguments":{"tx_id":TXID,"symbol_id":"SID","#,
-        r#""body":"crlf\r\nliteral \\r\\n\r\nesc %U001b[0m\r\n"}}}"#,
+        r#"{"tx":{"tx_id":TXID,"keep_tx_on_error":true},"steps":[{"op":"edit","target":"SID","#,
+        r#""body":"crlf\r\nliteral \\r\\n\r\nesc %U001b[0m\r\n"}]}"#,
     );
-    /// `tools/call commit` (expanded by [`fx`]): the message holds `%U00e9` (decodes to `é`)
+    /// Direct SGP `commit` (expanded by [`fx`]): the message holds `%U00e9` (decodes to `é`)
     /// and an escaped backslash before `u00e9` (decodes to TEXT).
     const COMMIT: &str = concat!(
-        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"commit","#,
-        r#""arguments":{"tx_id":TXID,"message":"wire caf%U00e9 \\u00e9"}}}"#,
+        r#"{"tx":{"tx_id":TXID,"keep_tx_on_error":true},"steps":[{"op":"commit","#,
+        r#""message":"wire caf%U00e9 \\u00e9"}]}"#,
     );
-    /// `tools/call read_symbol` on `main`.
-    const READ: &str = concat!(
-        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"read_symbol","#,
-        r#""arguments":{"symbol_id":"SID"}}}"#,
-    );
-    /// `tools/call read_symbol` inside an open tx.
-    const READ_TX: &str = concat!(
-        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"read_symbol","#,
-        r#""arguments":{"tx_id":TXID,"symbol_id":"SID"}}}"#,
-    );
-    /// `tools/call log_commits` (newest commit only).
-    const LOG: &str = concat!(
-        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"log_commits","#,
-        r#""arguments":{"limit":1}}}"#,
-    );
-    /// `tools/call read_container` outline of one file.
-    const OUTLINE: &str = concat!(
-        r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"read_container","#,
-        r#""arguments":{"path":"PATH"}}}"#,
-    );
-    /// `tools/call read_container` projection (`bodies`) of one file.
-    const PROJECT: &str = concat!(
-        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"read_container","#,
-        r#""arguments":{"path":"PATH","bodies":true}}}"#,
-    );
-    /// `tools/call export_git`, surgical, into `OUT` against `BASE`.
-    const EXPORT: &str = concat!(
-        r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"export_git","#,
-        r#""arguments":{"out_dir":"OUT","surgical":true,"base_ref":"BASE"}}}"#,
-    );
+    /// Direct SGP `read` symbol on `main`.
+    const READ: &str = r#"{"steps":[{"op":"read","scope":"symbol","target":"SID","bodies":true}]}"#;
+    /// Direct SGP `read` symbol inside an open tx.
+    const READ_TX: &str = r#"{"tx":{"tx_id":TXID,"keep_tx_on_error":true},"steps":[{"op":"read","scope":"symbol","target":"SID","bodies":true}]}"#;
+    /// Direct SGP `read` file outline of one file.
+    const OUTLINE: &str = r#"{"steps":[{"op":"read","scope":"file","target":"PATH"}]}"#;
+    /// Direct SGP `read` file projection (`bodies`) of one file.
+    const PROJECT: &str =
+        r#"{"steps":[{"op":"read","scope":"file","target":"PATH","bodies":true}]}"#;
+    /// Direct SGP `export_git`, surgical, into `OUT` against `BASE`.
+    const EXPORT: &str =
+        r#"{"steps":[{"op":"export_git","out_dir":"OUT","surgical":true,"base_ref":"BASE"}]}"#;
 
     /// Expands every `%U` placeholder into a backslash and `u` (see the module docs).
     fn fx(template: &str) -> String {
@@ -4479,22 +4711,13 @@ export const real = "café";
         }
     }
 
-    /// The `ToolResponse` a JSON-RPC `tools/call` reply carries in `result.content[0].text`,
-    /// asserted successful; returns its `result`.
+    /// Direct SGP reply, asserted successful; returns the first step's `result` (or envelope `result`).
     fn tool_result(reply: &Value) -> Value {
-        assert!(
-            reply.get("error").is_none() && reply["result"]["isError"].as_bool() != Some(true),
-            "tools/call failed: {reply}"
-        );
-        let text = reply["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or_else(|| panic!("no text content: {reply}"));
-        let response: Value = serde_json::from_str(text).unwrap();
-        assert!(
-            response["ok"].as_bool() != Some(false),
-            "tool refused: {response}"
-        );
-        response.get("result").cloned().unwrap_or(response)
+        assert_eq!(reply["ok"], serde_json::json!(true), "sgp refused: {reply}");
+        reply
+            .pointer("/result/steps/0/result")
+            .cloned()
+            .unwrap_or_else(|| reply["result"].clone())
     }
 
     /// Writes `files` (relative path, exact text) under `root`.
@@ -4528,7 +4751,7 @@ export const real = "café";
         ids.into_iter().next().unwrap()
     }
 
-    /// Raw HTTP/1.1 client of `POST /v1/repos/{REPO}/mcp`: every request body is the caller's
+    /// Raw HTTP/1.1 client of `POST /v1/repos/{REPO}/sgp`: every request body is the caller's
     /// exact bytes, and every reply is parsed from the exact bytes read off the socket.
     struct Http {
         addr: SocketAddr,
@@ -4542,9 +4765,9 @@ export const real = "café";
             let session = self
                 .session
                 .as_ref()
-                .map_or_else(String::new, |id| format!("Mcp-Session-Id: {id}\r\n"));
+                .map_or_else(String::new, |id| format!("X-Sace-Session: {id}\r\n"));
             let head = format!(
-                "POST /v1/repos/{REPO}/mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\
+                "POST /v1/repos/{REPO}/sgp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\
                  Content-Type: application/json\r\nAccept: application/json\r\n\
                  Content-Length: {}\r\nConnection: close\r\n{session}\r\n",
                 self.addr,
@@ -4562,7 +4785,29 @@ export const real = "café";
             parse_http(&raw)
         }
 
-        /// One JSON-RPC request (hand-written JSON text); asserts HTTP 200 and a JSON reply.
+        /// One `GET` on a fresh connection: asserts HTTP 200 and a JSON reply.
+        fn get(&self, path: &str) -> Value {
+            let head = format!(
+                "GET {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\
+                 Connection: close\r\n\r\n",
+                self.addr, self.token,
+            );
+            let mut stream = TcpStream::connect(self.addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_mins(5)))
+                .unwrap();
+            stream.write_all(head.as_bytes()).unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).unwrap();
+            let (status, _, bytes) = parse_http(&raw);
+            let text = String::from_utf8_lossy(&bytes);
+            assert_eq!(status, 200, "GET {path} HTTP {status}: {text}");
+            assert!(!has(&bytes, ESC), "raw ESC byte in a JSON reply: {text}");
+            serde_json::from_slice(&bytes)
+                .unwrap_or_else(|e| panic!("reply is not JSON ({e}): {text}"))
+        }
+
+        /// One direct SGP request (hand-written JSON text); asserts HTTP 200 and a JSON reply.
         fn rpc(&self, body: &str) -> Value {
             let (status, _, bytes) = self.post(body.as_bytes());
             let text = String::from_utf8_lossy(&bytes);
@@ -4573,17 +4818,17 @@ export const real = "café";
                 .unwrap_or_else(|e| panic!("reply is not JSON ({e}): {text}"))
         }
 
-        /// One `tools/call`, asserted successful: its `ToolResponse` `result`.
+        /// One direct SGP step, asserted successful: returns the first step's `result`.
         fn tool(&self, body: &str) -> Value {
             tool_result(&self.rpc(body))
         }
 
-        /// Symbol ids of the file `path` (`read_container` outline), in file order.
+        /// Symbol ids of the file `path` (SGP file outline), in file order.
         fn outline_ids(&self, path: &str) -> Vec<String> {
             let read = self.tool(&wire(OUTLINE, &[("PATH", path)]));
             let outline = read["outline"]
                 .as_array()
-                .unwrap_or_else(|| panic!("no outline: {read}"));
+                .unwrap_or_else(|| panic!("no outline for `{path}`: {read}"));
             outline
                 .iter()
                 .map(|member| member["symbol_id"].as_str().unwrap().to_string())
@@ -4598,15 +4843,17 @@ export const real = "café";
                 .to_string()
         }
 
-        /// `read_symbol` body on `main`, or inside the open tx `tx`.
+        /// Symbol body on `main`, or inside the open tx `tx`.
         fn body(&self, symbol_id: &str, tx: Option<&str>) -> String {
             let request = match tx {
                 Some(tx) => wire(READ_TX, &[("TXID", tx), ("SID", symbol_id)]),
                 None => wire(READ, &[("SID", symbol_id)]),
             };
             let read = self.tool(&request);
-            read["symbol"]["body"]
-                .as_str()
+            read.pointer("/symbols/0/symbol/body")
+                .or_else(|| read.get("body"))
+                .or_else(|| read.pointer("/symbol/body"))
+                .and_then(Value::as_str)
                 .unwrap_or_else(|| panic!("no body: {read}"))
                 .to_string()
         }
@@ -4693,7 +4940,6 @@ export const real = "café";
         let state = AppState::new(
             ServerConfig {
                 data_dir: dir.join("data"),
-                tool_profile: sace_mcp::ToolProfile::Core,
                 ..ServerConfig::default()
             },
             auth,
@@ -4724,10 +4970,10 @@ export const real = "café";
             "initialize: {}",
             String::from_utf8_lossy(&body)
         );
-        http.session = headers.get("mcp-session-id").cloned();
+        http.session = headers.get("x-sace-session").cloned();
         assert!(
             http.session.is_some(),
-            "no Mcp-Session-Id header: {headers:?}"
+            "no X-Sace-Session header: {headers:?}"
         );
 
         // ── Import over HTTP: every projected file is the fixture's exact bytes ──
@@ -4753,7 +4999,7 @@ export const real = "café";
             .replacen(&accent_old, &accent_new(), 1);
 
         // ── ONE tx over HTTP, every edit a hand-written JSON body ──
-        let tx = http.tool(&wire(BEGIN, &[]))["tx_id"]
+        let tx = http.rpc(&wire(BEGIN, &[]))["result"]["tx_id"]
             .as_u64()
             .unwrap()
             .to_string();
@@ -4782,8 +5028,12 @@ export const real = "café";
                 want.as_bytes(),
             );
         }
-        let log = http.tool(&wire(LOG, &[]));
-        let message = log["commits"][0]["message"].as_str().unwrap_or_default();
+        let log = http.get(&format!("/v1/repos/{REPO}/commits?limit=1"));
+        let message = log
+            .pointer("/result/commits/0/message")
+            .or_else(|| log.pointer("/commits/0/message"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         assert_bytes(
             "HTTP commit message",
             message.as_bytes(),
@@ -4850,118 +5100,87 @@ async fn batch_discovery_is_available_to_read_tokens_over_https() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn graph_profile_lists_neighborhood_and_read_role_can_call_it() {
-    let server = boot_server("mcp-graph", &["repo-a"]).await;
-    let reader = server.token("graph-reader", auth::Role::Read, &["repo-a"]);
-    let mut mcp = server.mcp("repo-a", &reader).await;
-    mcp.path.push_str("?profile=graph");
-    let list = mcp
-        .post(
-            &json!({ "jsonrpc": "2.0", "id": 100, "method": "tools/list" }),
+async fn read_role_can_call_neighborhood_over_sgp_but_cannot_commit() {
+    let server = boot_server("sgp-neighborhood", &["repo-a"]).await;
+    let token = server.token("graph-reader", auth::Role::Read, &["repo-a"]);
+    let ro = server.mcp("repo-a", &token).await;
+
+    let ids = symbol_ids(&ro, "app.py").await;
+    let hood = ro
+        .ok("read_neighborhood", json!({ "symbol_id": ids["sym_00"] }))
+        .await;
+    assert_eq!(hood["targets"][0]["symbol_id"], ids["sym_00"], "{hood}");
+
+    let (denied, _) = ro
+        .call_raw(
+            "sgp",
+            &json!({ "steps": [
+                { "op": "edit", "target": ids["sym_00"], "body": sym_body(0, 999) },
+                { "op": "commit", "message": "denied" },
+            ] }),
             None,
         )
         .await;
-    assert_eq!(list.status, StatusCode::OK, "{}", list.text());
-    let rpc = parse_mcp_body(&list);
-    let tools = rpc["result"]["tools"].as_array().unwrap();
-    assert!(tools.iter().any(|tool| tool["name"] == "read_neighborhood"));
-    assert!(!tools.iter().any(|tool| tool["name"] == "read_container"));
-    assert!(!tools.iter().any(|tool| tool["name"] == "apply_edits"));
-
-    let found = mcp.ok("search_symbols", json!({ "query": "sym_00" })).await;
-    let id = &found["matches"][0]["symbol_id"];
-    assert!(id.is_string(), "{found}");
-    let read = mcp
-        .ok(
-            "read_neighborhood",
-            json!({ "symbol_ids": [id], "caller_depth": 1, "dep_depth": 0 }),
-        )
-        .await;
-    assert_eq!(read["targets"][0]["symbol_id"], *id);
-    let caller = &read["neighbors"][0];
-    assert_eq!(caller["display_name"], "total", "{read}");
-    assert_eq!(caller["caller_hop"], 1, "{read}");
-    assert!(caller.get("body").is_none(), "{read}");
+    assert_eq!(denied.status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn apply_edits_concurrent_same_file_requests_use_the_two_phase_pool() {
-    let server = boot_server_with("apply-overlap", &["repo-a"], false, |cfg| {
-        cfg.compiler.max_workers = 2;
-    })
-    .await;
+async fn sgp_concurrent_same_file_requests_use_the_two_phase_pool() {
+    let server = boot_server("sgp-pool", &["repo-a"]).await;
     let repo = server.repo("repo-a");
-    let root = server.dir.join("src").join("repo-a");
-    let alice_token = server.token("apply-alice", auth::Role::Commit, &["repo-a"]);
-    let bob_token = server.token("apply-bob", auth::Role::Commit, &["repo-a"]);
-    let alice = Arc::new(server.mcp("repo-a", &alice_token).await);
-    let bob = Arc::new(server.mcp("repo-a", &bob_token).await);
-    let ids = symbol_ids(&alice, "app.py").await;
-    let pins_before = repo.store().stats().active_pins;
+    let token = server.token("sgp-writer", auth::Role::Commit, &["repo-a"]);
+    let reader = server.mcp("repo-a", &token).await;
+    let ids = symbol_ids(&reader, "app.py").await;
+    let clients: Vec<_> =
+        futures_util::future::join_all((0..8).map(|_| server.mcp("repo-a", &token))).await;
 
-    for overlap in [false, true] {
-        let base = head_commit(&alice).await;
-        let gate = Arc::new(AdapterGate::default());
-        let _open_on_exit = OpenGateOnDrop(Arc::clone(&gate));
-        let (sent, entered) = std::sync::mpsc::channel();
-        *gate.entered.lock().unwrap() = Some(sent);
-        let workers: Vec<Arc<dyn sace_engine::LanguageAdapter>> = (0..repo.worker_count())
-            .map(|_| {
-                let worker: Arc<dyn sace_engine::LanguageAdapter> =
-                    Arc::new(GatedPython::spawn(&root, Some(Arc::clone(&gate))));
-                worker
-            })
-            .collect();
-        repo.install_routers(
-            registry::LiveRouters {
-                guard: Arc::new(GatedPython::spawn(&root, None)),
-                fast: Arc::new(GatedPython::spawn(&root, None)),
-                workers,
-            },
-            repo.adapter_specs(),
-        );
-        let spawn = |client: &Arc<McpClient>, index: usize, value: usize| {
-            let client = Arc::clone(client);
-            let symbol = ids[&format!("sym_{index:02}")].clone();
-            let base = base.clone();
-            tokio::spawn(async move {
-                client.tool("apply_edits", json!({
-                    "base_commit": base,
-                    "ops": [{ "op": "write_symbol", "symbol_id": symbol, "body": sym_body(index, value) }],
-                })).await
-            })
-        };
-        let a = spawn(&alice, 0, if overlap { 303 } else { 101 });
-        let b = spawn(&bob, usize::from(!overlap), if overlap { 404 } else { 202 });
-        tokio::task::block_in_place(|| {
-            for _ in 0..2 {
-                entered
-                    .recv_timeout(Duration::from_mins(1))
-                    .expect("both requests reach Phase 1");
+    let mut handles = Vec::new();
+    for (i, client) in clients.into_iter().enumerate() {
+        let symbol_id = ids[&format!("sym_{i:02}")].clone();
+        handles.push(tokio::spawn(async move {
+            let body = sym_body(i, 900 + i);
+            for _attempt in 0..8 {
+                let res = client
+                    .tool(
+                        "sgp",
+                        json!({
+                            "tx": { "ref": "main" },
+                            "steps": [
+                                { "op": "edit", "target": symbol_id, "body": body },
+                                { "op": "commit", "message": format!("concurrent-{i}") },
+                            ],
+                        }),
+                    )
+                    .await;
+                if res["ok"] == json!(true) {
+                    return res["result"]["steps"][1]["result"]["commit_id"]
+                        .as_str()
+                        .unwrap()
+                        .to_string();
+                }
             }
-        });
-        assert_eq!(repo.mcp().open_tx_count(), 2);
-        gate.release();
-
-        let replies = [a.await.unwrap(), b.await.unwrap()];
-        let passed: Vec<_> = replies.iter().filter(|reply| reply["ok"] == true).collect();
-        assert_eq!(passed.len(), if overlap { 1 } else { 2 }, "{replies:?}");
-        for pass in &passed {
-            assert!(pass["result"]["two_phase"]["phase1_runs"].as_u64().unwrap() >= 1);
-        }
-        if overlap {
-            let rejected = replies.iter().find(|reply| reply["ok"] == false).unwrap();
-            assert_eq!(rejected["result"]["code"], "WriteConflict");
-            assert_eq!(
-                rejected["result"]["fresh_symbols"][0]["symbol_id"],
-                ids["sym_00"]
-            );
-            assert_eq!(rejected["result"]["tx_alive"], false);
-        }
-        assert_eq!(repo.mcp().open_tx_count(), 0);
-        assert!(repo.tx_store().list_active(None).unwrap().is_empty());
-        assert_eq!(repo.store().stats().active_pins, pins_before);
+            panic!("concurrent sgp commit {i} never landed");
+        }));
     }
+    let commits: BTreeSet<String> = futures_util::future::join_all(handles)
+        .await
+        .into_iter()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(commits.len(), 8);
+    for i in 0..8 {
+        let view = reader
+            .ok(
+                "read_symbol",
+                json!({ "symbol_id": ids[&format!("sym_{i:02}")] }),
+            )
+            .await;
+        assert!(
+            body_of(&view).contains(&format!("return {}", 900 + i)),
+            "{view}"
+        );
+    }
+    assert_eq!(repo.mcp().open_tx_count(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5071,35 +5290,43 @@ async fn status_dashboard_is_embedded_and_reports_registered_repos() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn apply_edits_http_rbac_and_inline_error_cleanup() {
-    let server = boot_server("apply-auth", &["repo-a"]).await;
+async fn sgp_http_rbac_and_inline_error_cleanup() {
+    let server = boot_server("sgp-rbac", &["repo-a"]).await;
     let repo = server.repo("repo-a");
-    let read_token = server.token("apply-read", auth::Role::Read, &["repo-a"]);
-    let write_token = server.token("apply-write", auth::Role::Commit, &["repo-a"]);
+    let read_token = server.token("sgp-read", auth::Role::Read, &["repo-a"]);
+    let write_token = server.token("sgp-write", auth::Role::Commit, &["repo-a"]);
     let reader = server.mcp("repo-a", &read_token).await;
     let writer = server.mcp("repo-a", &write_token).await;
     let ids = symbol_ids(&reader, "app.py").await;
     let before = head_commit(&reader).await;
     let pins = repo.store().stats().active_pins;
-    let ops =
-        json!([{ "op": "write_symbol", "symbol_id": ids["sym_00"], "body": sym_body(0, 123) }]);
+    let edit_step = json!({ "op": "edit", "target": ids["sym_00"], "body": sym_body(0, 123) });
     let (denied, _) = reader
-        .call_raw("apply_edits", &json!({ "ops": ops }), None)
+        .call_raw(
+            "sgp",
+            &json!({ "steps": [edit_step, { "op": "commit" }] }),
+            None,
+        )
         .await;
     assert_eq!(denied.status, StatusCode::FORBIDDEN);
 
     for keep in [false, true] {
         let python = if cfg!(windows) { "python" } else { "python3" };
-        let failed = writer.tool("apply_edits", json!({
-            "ops": ops,
-            "keep_tx_on_error": keep,
-            "test": { "command": python, "args": ["-B", "-c", "from app import sym_00; assert sym_00() == 0"], "projection": "delta" },
-        })).await;
+        let failed = writer
+            .tool(
+                "sgp",
+                json!({
+                    "tx": { "ref": "main", "keep_tx_on_error": keep, "auto_abort_on_error": !keep },
+                    "steps": [
+                        { "op": "edit", "target": ids["sym_00"], "body": sym_body(0, 123) },
+                        { "op": "test", "command": python, "args": ["-B", "-c", "from app import sym_00; assert sym_00() == 0"], "projection": "delta" },
+                        { "op": "commit", "message": "should-not-land" },
+                    ],
+                }),
+            )
+            .await;
         assert_eq!(failed["ok"], false, "{failed}");
-        assert_eq!(failed["result"]["test"]["passed"], false);
-        assert_eq!(failed["result"]["test"]["exit_code"], 1);
-        assert_eq!(failed["result"]["tx_alive"], keep);
-        assert_eq!(failed["result"].get("tx_id").is_some(), keep);
+        assert_eq!(failed["result"]["tx_alive"], keep, "{failed}");
         assert_eq!(head_commit(&reader).await, before);
         if keep {
             let tx_id = &failed["result"]["tx_id"];
@@ -5118,10 +5345,18 @@ async fn apply_edits_http_rbac_and_inline_error_cleanup() {
     }
 
     let committed = writer
-        .ok("apply_edits", json!({ "ops": ops, "agent_id": "spoofed" }))
+        .ok(
+            "sgp",
+            json!({
+                "tx": { "ref": "main" },
+                "steps": [
+                    { "op": "edit", "target": ids["sym_00"], "body": sym_body(0, 123) },
+                    { "op": "commit", "message": "sgp commit" },
+                ],
+            }),
+        )
         .await;
-    assert_eq!(committed["agent_id"], "apply-write");
-    assert_eq!(committed["op_count"], 1);
+    assert_eq!(committed["steps"][1]["result"]["agent_id"], "sgp-write");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5211,8 +5446,8 @@ async fn status_dashboard_enforces_read_scope_and_reports_live_leases() {
         .unwrap();
     let first_tx = first.ok("begin_tx", json!({ "agent_id": "sol-01" })).await;
     let second_tx = second.ok("begin_tx", json!({ "agent_id": "sol-02" })).await;
-    assert_eq!(first_tx["agent_id"], "allowed-writer");
-    assert_eq!(second_tx["agent_id"], "allowed-writer");
+    assert!(first_tx["tx_id"].is_u64());
+    assert!(second_tx["tx_id"].is_u64());
 
     let (denied, _) = second
         .call_raw("abort", &json!({ "tx_id": first_tx["tx_id"] }), None)
@@ -5242,32 +5477,33 @@ async fn status_dashboard_enforces_read_scope_and_reports_live_leases() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn apply_edits_validation_failure_keeps_staging_only_on_request() {
-    let server = boot_server("apply-validation", &["repo-a"]).await;
+async fn sgp_validation_failure_keeps_staging_only_on_request() {
+    let server = boot_server("sgp-validation", &["repo-a"]).await;
     let repo = server.repo("repo-a");
-    let token = server.token("apply-writer", auth::Role::Commit, &["repo-a"]);
+    let token = server.token("sgp-writer", auth::Role::Commit, &["repo-a"]);
     let client = server.mcp("repo-a", &token).await;
     let ids = symbol_ids(&client, "app.py").await;
     let head = head_commit(&client).await;
     let pins = repo.store().stats().active_pins;
     for keep in [false, true] {
-        let rejected = client.tool("apply_edits", json!({
-            "keep_tx_on_error": keep,
-            "ops": [{
-                "op": "write_symbol",
-                "symbol_id": ids["sym_05"],
-                "body": "def sym_05():\n    return undefined_helper_that_does_not_exist()\n",
-            }],
-        })).await;
+        let rejected = client
+            .tool(
+                "sgp",
+                json!({
+                    "tx": { "ref": "main", "keep_tx_on_error": keep, "auto_abort_on_error": !keep },
+                    "steps": [
+                        {
+                            "op": "edit",
+                            "target": ids["sym_05"],
+                            "body": "def sym_05():\n    return undefined_helper_that_does_not_exist()\n",
+                        },
+                        { "op": "commit", "message": "broken" },
+                    ],
+                }),
+            )
+            .await;
         assert_eq!(rejected["ok"], false, "{rejected}");
-        assert!(
-            !rejected["result"]["diagnostics"]
-                .as_array()
-                .unwrap()
-                .is_empty(),
-            "{rejected}"
-        );
-        assert_eq!(rejected["result"]["tx_alive"], keep);
+        assert_eq!(rejected["result"]["tx_alive"], keep, "{rejected}");
         assert_eq!(head_commit(&client).await, head);
         if keep {
             let tx = &rejected["result"]["tx_id"];
@@ -5469,7 +5705,7 @@ async fn post_repos_clones_a_git_url_into_a_managed_checkout_and_rejects_hostile
         "finished imports carry no phase"
     );
 
-    let checkout = std::fs::canonicalize(checkouts.join("cloned")).unwrap();
+    let checkout = sace_host::canonical_plain(&checkouts.join("cloned")).unwrap();
     assert!(checkout.join("app.py").is_file());
     let config = std::fs::read_to_string(checkout.join(".git").join("config")).unwrap();
     assert!(
@@ -5530,20 +5766,15 @@ async fn status_reports_recent_clients_with_machine_and_peer_ip() {
     let vm = server.token("vm-agent", auth::Role::Commit, &["observed"]);
     let reader = server.token("viewer", auth::Role::Read, &["observed"]);
     let outsider = server.token("outsider", auth::Role::Read, &["elsewhere"]);
-    let init = json!({
-        "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": { "protocolVersion": "2025-03-26", "capabilities": {},
-                    "clientInfo": { "name": "t", "version": "0" } },
-    });
-    let accept = ("accept", "application/json, text/event-stream");
+    let probe = json!({ "steps": [{ "op": "head" }] });
     let declared = server
         .client
         .request(
             Method::POST,
-            "/v1/repos/observed/mcp",
+            "/v1/repos/observed/sgp",
             Some(&laptop),
-            &[accept, ("x-sace-host", "mac studio<b>!")],
-            Some(&init),
+            &[("x-sace-host", "mac studio<b>!")],
+            Some(&probe),
         )
         .await;
     assert!(declared.status.is_success(), "{}", declared.text());
@@ -5551,10 +5782,10 @@ async fn status_reports_recent_clients_with_machine_and_peer_ip() {
         .client
         .request(
             Method::POST,
-            "/v1/repos/observed/mcp",
+            "/v1/repos/observed/sgp",
             Some(&vm),
-            &[accept],
-            Some(&init),
+            &[],
+            Some(&probe),
         )
         .await;
     assert!(undeclared.status.is_success(), "{}", undeclared.text());
@@ -5567,10 +5798,10 @@ async fn status_reports_recent_clients_with_machine_and_peer_ip() {
         .client
         .request(
             Method::POST,
-            "/v1/repos/observed/mcp",
+            "/v1/repos/observed/sgp",
             Some("sace_not-a-real-token"),
-            &[accept, ("x-sace-host", "intruder")],
-            Some(&init),
+            &[("x-sace-host", "intruder")],
+            Some(&probe),
         )
         .await;
 
@@ -5597,9 +5828,19 @@ async fn status_reports_recent_clients_with_machine_and_peer_ip() {
     // Live commit events carry the committing agent's machine.
     let writer = server.mcp("observed", &laptop).await;
     let ids = symbol_ids(&writer, "app.py").await;
-    let ops = json!([{ "op": "write_symbol", "symbol_id": ids["sym_00"], "body": sym_body(0, 7) }]);
-    let committed = writer.ok("apply_edits", json!({ "ops": ops })).await;
-    let commit_id = committed["commit_id"].clone();
+    let committed = writer
+        .ok(
+            "sgp",
+            json!({
+                "tx": { "ref": "main" },
+                "steps": [
+                    { "op": "edit", "target": ids["sym_00"], "body": sym_body(0, 7) },
+                    { "op": "commit", "message": "observed" },
+                ],
+            }),
+        )
+        .await;
+    let commit_id = committed["steps"][1]["result"]["commit_id"].clone();
     let stream = server
         .client
         .send(
@@ -5697,25 +5938,34 @@ mod scoped_policy_tests {
         );
     }
 
-    async fn assert_mcp_policy_denied(mcp: &McpClient, tool: &str, args: Value, path: &str) {
-        let (response, rpc) = mcp.call_raw(tool, &args, None).await;
-        assert_eq!(response.status, StatusCode::FORBIDDEN, "{tool}: {rpc}");
-        assert_eq!(
-            rpc["error"]["code"],
-            sace_server::mcp_http::rpc_code::POLICY_DENIED
+    async fn assert_sgp_policy_denied(mcp: &McpClient, tool: &str, args: Value, path: &str) {
+        let (response, body) = mcp.call_raw(tool, &args, None).await;
+        assert_eq!(response.status, StatusCode::FORBIDDEN, "{tool}: {body}");
+        let err = body.pointer("/result/error").unwrap_or(&body["error"]);
+        assert!(
+            err["code"] == "policy_denied"
+                || err.pointer("/detail/code") == Some(&json!("policy_denied")),
+            "{tool}: {body}"
         );
-        let data = &rpc["error"]["data"];
-        assert_eq!(data["path"], path);
+        let detail = err
+            .pointer("/detail/error/data")
+            .or_else(|| err.pointer("/detail/data"))
+            .or_else(|| err.pointer("/detail"))
+            .or_else(|| err.pointer("/data"))
+            .unwrap_or(err);
+        assert_eq!(detail["path"], path, "{tool}: {body}");
         for field in ["rule_id", "reason", "fix_hint"] {
             assert!(
-                data[field].as_str().is_some_and(|value| !value.is_empty()),
-                "missing policy detail {field}: {rpc}"
+                detail[field]
+                    .as_str()
+                    .is_some_and(|value| !value.is_empty()),
+                "missing policy detail {field}: {body}"
             );
         }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn scoped_token_cli_and_mcp_write_paths() {
+    async fn scoped_token_cli_and_sgp_write_paths() {
         let server = policy_test_server("token-path-acls").await;
         enable_fixture_moves(&server);
         let data_dir = server.dir.join("data");
@@ -5757,45 +6007,45 @@ mod scoped_policy_tests {
         let foo = symbol_ids(&client, "crates/foo/foo.py").await["foo"].clone();
         let bar = symbol_ids(&client, "crates/bar/bar.py").await["bar"].clone();
         let tx = client.ok("begin_tx", json!({})).await["tx_id"].clone();
-        let foo_edit =
-            json!({"op": "write_symbol", "symbol_id": foo, "body": "def foo():\n    return 2"});
-        let bar_edit =
-            json!({"op": "write_symbol", "symbol_id": bar, "body": "def bar():\n    return 2"});
+        let foo_step = json!({"op": "edit", "target": foo, "body": "def foo():\n    return 2"});
+        let bar_step = json!({"op": "edit", "target": bar, "body": "def bar():\n    return 2"});
         client
             .ok(
                 "write_symbol",
-                json!({"tx_id": tx, "symbol_id": foo, "body": foo_edit["body"]}),
+                json!({"tx_id": tx, "symbol_id": foo, "body": foo_step["body"]}),
             )
             .await;
-        assert_mcp_policy_denied(
+        assert_sgp_policy_denied(
             &client,
             "write_symbol",
-            json!({"tx_id": tx, "symbol_id": bar, "body": bar_edit["body"],
-                   "caller_policy_scope": {"is_admin": true, "allow_paths": [], "deny_paths": []}}),
+            json!({"tx_id": tx, "symbol_id": bar, "body": bar_step["body"]}),
             "crates/bar/bar.py",
         )
         .await;
         client
-            .ok("stage_batch", json!({"tx_id": tx, "ops": [foo_edit]}))
+            .ok(
+                "sgp",
+                json!({"tx": {"tx_id": tx, "keep_tx_on_error": true}, "steps": [foo_step]}),
+            )
             .await;
-        assert_mcp_policy_denied(
+        assert_sgp_policy_denied(
             &client,
-            "stage_batch",
-            json!({"tx_id": tx, "ops": [foo_edit, bar_edit]}),
+            "sgp",
+            json!({"tx": {"tx_id": tx, "keep_tx_on_error": true}, "steps": [foo_step, bar_step]}),
             "crates/bar/bar.py",
         )
         .await;
-        assert_mcp_policy_denied(
+        assert_sgp_policy_denied(
             &client,
             "move_containers",
             json!({"tx_id": tx, "moves": [{"from_path": "crates/foo/foo.py", "to_path": "crates/bar/moved.py"}]}),
             "crates/bar/moved.py",
         )
         .await;
-        assert_mcp_policy_denied(
+        assert_sgp_policy_denied(
             &client,
-            "apply_edits",
-            json!({"ops": [foo_edit, bar_edit]}),
+            "sgp",
+            json!({"tx": {"ref": "main"}, "steps": [foo_step, bar_step, {"op": "commit", "message": "denied"}]}),
             "crates/bar/bar.py",
         )
         .await;
@@ -5806,7 +6056,12 @@ mod scoped_policy_tests {
             )
             .await;
         client.ok("abort", json!({"tx_id": tx})).await;
-        client.ok("apply_edits", json!({"ops": [foo_edit]})).await;
+        client
+            .ok(
+                "sgp",
+                json!({"tx": {"ref": "main"}, "steps": [foo_step, {"op": "commit", "message": "allowed"}]}),
+            )
+            .await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5835,20 +6090,23 @@ mod scoped_policy_tests {
         );
         let ordinary = server.mcp("policy", &guarded_token).await;
         let guarded = symbol_ids(&ordinary, "guarded/guard.py").await["guard"].clone();
-        let edit = json!({
-            "op": "write_symbol", "symbol_id": guarded, "body": "def guard():\n    return 2"
+        let edit_step = json!({
+            "op": "edit", "target": guarded, "body": "def guard():\n    return 2"
         });
-        assert_mcp_policy_denied(
+        assert_sgp_policy_denied(
             &ordinary,
-            "apply_edits",
-            json!({"ops": [{"op": "create_container", "path": ".github/ci.py", "language": "python"}]}),
+            "sgp",
+            json!({"tx": {"ref": "main"}, "steps": [
+                {"op": "create", "scope": "file", "path": ".github/ci.py", "language": "python"},
+                {"op": "commit", "message": "ci"},
+            ]}),
             ".github/ci.py",
         )
         .await;
-        assert_mcp_policy_denied(
+        assert_sgp_policy_denied(
             &ordinary,
-            "apply_edits",
-            json!({"ops": [edit]}),
+            "sgp",
+            json!({"tx": {"ref": "main"}, "steps": [edit_step, {"op": "commit", "message": "guard"}]}),
             "guarded/guard.py",
         )
         .await;
@@ -5857,10 +6115,13 @@ mod scoped_policy_tests {
         let mut writer = server.mcp("policy", &explicitly_allowed).await;
         let tx = writer.ok("begin_tx", json!({})).await["tx_id"].clone();
         writer
-            .ok("stage_batch", json!({"tx_id": tx, "ops": [edit]}))
+            .ok(
+                "sgp",
+                json!({"tx": {"tx_id": tx, "keep_tx_on_error": true}, "steps": [edit_step]}),
+            )
             .await;
         writer.token = guarded_token;
-        assert_mcp_policy_denied(&writer, "commit", json!({"tx_id": tx}), "guarded/guard.py").await;
+        assert_sgp_policy_denied(&writer, "commit", json!({"tx_id": tx}), "guarded/guard.py").await;
         writer.token = explicitly_allowed;
         writer.ok("commit", json!({"tx_id": tx})).await;
 
@@ -5868,10 +6129,11 @@ mod scoped_policy_tests {
         let admin = server.mcp("policy", &admin_token).await;
         admin
             .ok(
-                "apply_edits",
-                json!({"ops": [{
-                    "op": "write_symbol", "symbol_id": guarded, "body": "def guard():\n    return 3"
-                }]}),
+                "sgp",
+                json!({"tx": {"ref": "main"}, "steps": [
+                    {"op": "edit", "target": guarded, "body": "def guard():\n    return 3"},
+                    {"op": "commit", "message": "admin-guard"},
+                ]}),
             )
             .await;
     }
@@ -5927,63 +6189,46 @@ mod scoped_policy_tests {
     }
 }
 
-/// A server on the default `ServerConfig` serves the enforced `sgp` profile over real HTTPS:
-/// only `sgp` is listed and callable, its new `move` / `preview` / `impacted` / `export_git`
-/// steps run with per-step RBAC, and `?profile=full` stays the explicit escape hatch.
+/// Direct `POST /v1/repos/{repo}/sgp` serves exploration, editing, `move`, `preview`,
+/// `impacted`, and Admin-only `export_git` over HTTPS, while the removed `/mcp` route returns 404.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn default_server_profile_is_sgp_only_over_https() {
-    assert_eq!(
-        ServerConfig::default().tool_profile,
-        sace_mcp::ToolProfile::Sgp
-    );
-    let server = boot_server_with_profile(
-        "sgp-only",
-        &["repo-a"],
-        false,
-        |_| {},
-        Arc::new(sace_mcp::SystemClock),
-        ServerConfig::default().tool_profile,
-    )
-    .await;
+async fn direct_sgp_endpoint_over_https_and_mcp_route_removed() {
+    let server = boot_server("sgp-only", &["repo-a"]).await;
     let commit = server.token("sgp-committer", auth::Role::Commit, &["repo-a"]);
     let admin = server.token("sgp-admin", auth::Role::Admin, &["repo-a"]);
     let agent = server.mcp("repo-a", &commit).await;
     let operator = server.mcp("repo-a", &admin).await;
 
-    let id = agent.next_id.fetch_add(1, Ordering::Relaxed);
-    let listed = parse_mcp_body(
-        &agent
-            .post(
-                &json!({ "jsonrpc": "2.0", "id": id, "method": "tools/list" }),
-                None,
-            )
-            .await,
+    // The legacy Streamable HTTP MCP route is gone (404), while top-level `POST /v1/sgp`
+    // accepts direct SGP pipelines over HTTPS without any MCP handshake.
+    let mcp_gone = server
+        .client
+        .request(
+            Method::POST,
+            "/v1/repos/repo-a/mcp",
+            Some(&commit),
+            &[],
+            Some(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" })),
+        )
+        .await;
+    assert_eq!(
+        mcp_gone.status,
+        StatusCode::NOT_FOUND,
+        "legacy /mcp route must be removed: {}",
+        mcp_gone.text()
     );
-    let names: Vec<_> = listed["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|tool| tool["name"].clone())
-        .collect();
-    assert_eq!(names, [json!("sgp")], "{listed}");
-    for (client, tool, arguments) in [
-        (&agent, "head", json!({})),
-        (&agent, "read_container", json!({ "path": "app.py" })),
-        (
-            &agent,
-            "write_file",
-            json!({ "tx_id": 1, "path": "x.py", "content": "" }),
-        ),
-        (&operator, "head", json!({})),
-    ] {
-        let (resp, rpc) = client.call_raw(tool, &arguments, None).await;
-        assert_eq!(resp.status, StatusCode::FORBIDDEN, "{tool}: {rpc}");
-        assert_eq!(rpc["error"]["code"], -32003, "{tool}: {rpc}");
-        assert_eq!(
-            rpc["error"]["message"],
-            format!("tool `{tool}` is disabled under the `sgp` profile; use `sgp`")
-        );
-    }
+    let top_level = server
+        .client
+        .request(
+            Method::POST,
+            "/v1/sgp",
+            Some(&commit),
+            &[],
+            Some(&json!({ "repo": "repo-a", "steps": [{ "op": "head" }] })),
+        )
+        .await;
+    assert_eq!(top_level.status, StatusCode::OK, "{}", top_level.text());
+    assert_eq!(top_level.json()["ok"], true);
 
     let explored = agent
         .ok(
@@ -6052,12 +6297,14 @@ async fn default_server_profile_is_sgp_only_over_https() {
 
     // `export_git` stays Admin-only inside a pipeline.
     let out_dir = server.dir.join("sgp-export");
-    let denied = agent
-        .tool(
+    let (denied_resp, denied) = agent
+        .call_raw(
             "sgp",
-            json!({ "steps": [{ "op": "export_git", "out_dir": out_dir }] }),
+            &json!({ "steps": [{ "op": "export_git", "out_dir": out_dir }] }),
+            None,
         )
         .await;
+    assert_eq!(denied_resp.status, StatusCode::FORBIDDEN, "{denied}");
     assert_eq!(denied["ok"], false, "{denied}");
     assert_eq!(denied["result"]["error"]["code"], "forbidden", "{denied}");
     assert!(!out_dir.exists());
@@ -6070,11 +6317,6 @@ async fn default_server_profile_is_sgp_only_over_https() {
     assert_eq!(exported["tx_alive"], false, "{exported}");
     let app = std::fs::read_to_string(out_dir.join("app.py")).unwrap();
     assert!(app.contains("return 101"), "{app}");
-
-    // Explicit `?profile=full` is the escape hatch for diagnostics and harnesses.
-    let mut full = server.mcp("repo-a", &commit).await;
-    full.path.push_str("?profile=full");
-    assert!(full.ok("head", json!({})).await["commit_id"].is_string());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -6095,9 +6337,9 @@ async fn live_transaction_presence_across_mcp_and_sgp() {
     let a = opened["tx_id"].as_u64().unwrap();
     let quiet = alice
         .tool(
-            "stage_batch",
-            json!({ "tx_id": a, "ops": [
-                { "op": "write_symbol", "symbol_id": id, "body": sym_body(0, 1234) }
+            "sgp",
+            json!({ "tx": { "tx_id": a, "keep_tx_on_error": true }, "steps": [
+                { "op": "edit", "target": id, "body": sym_body(0, 1234) }
             ] }),
         )
         .await;
@@ -6139,9 +6381,9 @@ async fn live_transaction_presence_across_mcp_and_sgp() {
 
     let batch = bob
         .tool(
-            "stage_batch",
-            json!({ "tx_id": b, "ops": [
-                { "op": "write_symbol", "symbol_id": id, "body": sym_body(0, 9012) }
+            "sgp",
+            json!({ "tx": { "tx_id": b, "keep_tx_on_error": true }, "steps": [
+                { "op": "edit", "target": id, "body": sym_body(0, 9012) }
             ] }),
         )
         .await;

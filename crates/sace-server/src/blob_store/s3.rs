@@ -25,7 +25,6 @@ use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::client::conn::http1::SendRequest;
-use hyper_util::rt::TokioIo;
 use rustls::pki_types::{CertificateDer, ServerName};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -1096,14 +1095,9 @@ async fn handshake<S>(stream: S) -> Result<Sender, BlobError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+    crate::http_client::handshake_http1(stream)
         .await
-        .map_err(|e| BlobError::Io(format!("HTTP handshake: {e}")))?;
-    tokio::spawn(async move {
-        // Connection errors surface on the request / body futures; nothing to report here.
-        let _closed = connection.await;
-    });
-    Ok(sender)
+        .map_err(|e| BlobError::Io(format!("HTTP handshake: {e}")))
 }
 
 /// Bounded pool of idle keep-alive connections. A connection enters it only after its response
@@ -1446,22 +1440,15 @@ fn xml_escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// rustls client config (`ring`, HTTP/1.1 ALPN) trusting the CA roots from [`load_ca_roots`].
+/// TLS 1.3-only rustls client config (`aws-lc-rs`, HTTP/1.1 ALPN) trusting the CA roots from [`load_ca_roots`].
 fn tls_client_config() -> Result<Arc<rustls::ClientConfig>, BlobError> {
     let roots = load_ca_roots(
         &|var| std::env::var_os(var),
         SYSTEM_CA_BUNDLES,
         &native_ca_certs,
     )?;
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| BlobError::Config(format!("TLS configuration: {e}")))?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(Arc::new(config))
+    crate::http_client::tls_config_with_roots(roots, true)
+        .map_err(|e| BlobError::Config(format!("TLS configuration: {e}")))
 }
 
 /// The OS trust store: what [`native_ca_certs`] reads.
@@ -2053,7 +2040,7 @@ mod tests {
 
     /// Self-signed CA certificate PEM with a unique key (so two calls never share a DER).
     fn ca_pem(common_name: &str) -> String {
-        let key = rcgen::KeyPair::generate().unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         params

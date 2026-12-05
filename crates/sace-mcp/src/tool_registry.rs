@@ -50,7 +50,7 @@ pub enum OffLockMode {
     /// Both [`Self::PooledRead`] (no `tx_id`) and a detached tx read (with one).
     PooledOrTxDetached,
     /// A dedicated host path that releases every lock for its slow phase (`run_tests`,
-    /// `preview_tx`, `commit`'s Phase 1, `export_git`, `export_pr`, `apply_edits`, ...).
+    /// `preview_tx`, `commit`'s Phase 1, `export_git`, `export_pr`, ...).
     Dedicated,
 }
 
@@ -161,6 +161,7 @@ mcp_tools! {
     FindImpactedTests => "find_impacted_tests",
     GraphHealth => "graph_health",
     ListUnresolved => "list_unresolved",
+    AuditBloat => "audit_bloat",
     ListBranches => "list_branches",
     BeginTx => "begin_tx",
     WriteSymbol => "write_symbol",
@@ -171,7 +172,6 @@ mcp_tools! {
     DeleteSymbol => "delete_symbol",
     RebaseTx => "rebase_tx",
     Commit => "commit",
-    ApplyEdits => "apply_edits",
     Abort => "abort",
     MergeBranches => "merge_branches",
     CreateBranch => "create_branch",
@@ -225,6 +225,7 @@ impl McpTool {
                 | Self::FindImpactedTests
                 | Self::GraphHealth
                 | Self::ListUnresolved
+                | Self::AuditBloat
                 | Self::ListBranches => (Read, FastAst, false, PooledOrTxDetached, false),
                 Self::DiffRefs => (Read, FastAst, false, PooledRead, false),
                 // A plan is a pure dry run over a detached tx copy (#281): never under the
@@ -248,13 +249,12 @@ impl McpTool {
                 Self::RebaseTx => (Commit, FastAst, true, Locked, false),
                 Self::Commit => (Commit, CompileOnTx, true, Dedicated, false),
                 Self::PreviewTx => (Commit, CompileOnTx, false, Dedicated, false),
-                Self::BeginTx => (Commit, FastAst, false, Dedicated, false),
+                Self::BeginTx | Self::TestStatus | Self::ExportPr => {
+                    (Commit, FastAst, false, Dedicated, false)
+                }
                 // `merge_branches` builds its mandatory policy context itself (issue #212).
                 Self::Abort | Self::CreateBranch | Self::DeleteBranch | Self::MergeBranches => {
                     (Commit, FastAst, false, Locked, false)
-                }
-                Self::ApplyEdits | Self::TestStatus | Self::ExportPr => {
-                    (Commit, FastAst, false, Dedicated, false)
                 }
                 Self::RunTests => (Commit, Test, false, Dedicated, false),
                 // Generators run on a detached tx copy (no runtime lock / writer connection for
@@ -286,7 +286,6 @@ impl fmt::Display for McpTool {
 mod tests {
     use super::{McpTool, OffLockMode, ToolDescriptor, ToolLane, ToolRole};
     use crate::McpServer;
-    use crate::tool_profiles::ToolProfile;
     use serde_json::Value;
     use std::collections::BTreeSet;
 
@@ -306,7 +305,7 @@ mod tests {
     /// descriptor.
     #[test]
     fn every_advertised_schema_is_registered() {
-        let Value::Array(tools) = McpServer::tool_schemas_for(ToolProfile::Full) else {
+        let Value::Array(tools) = McpServer::tool_schemas() else {
             panic!("tool schemas are an array");
         };
         for tool in tools {

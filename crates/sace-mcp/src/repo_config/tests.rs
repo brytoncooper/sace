@@ -983,3 +983,69 @@ fn adapters_take_a_table_per_language_and_typescript_takes_a_checker() {
     let err = LocalConfig::parse("[adapters.typescript]\nchecker = \"tsc\"\n").unwrap_err();
     assert_eq!(err[0].key, "adapters");
 }
+
+#[test]
+fn policy_supports_opt_in_bloat_guardrails() {
+    let default = RepoConfig::parse("[policy]\nprotected_paths = [\".github/**\"]\n")
+        .expect("legacy policy still parses");
+    assert!(!default.policy.bloat_policy_enabled());
+    assert!(!default.policy.has_active_bloat_checks());
+    assert_eq!(
+        default.policy.effective_enforcement(),
+        sace_model::PolicyEnforcement::Warn
+    );
+
+    let warn = RepoConfig::parse(
+        r#"
+[policy]
+enforcement = "warn"
+max_container_lines = 500
+max_symbol_lines = 120
+"#,
+    )
+    .expect("opt-in warn policy");
+    assert!(warn.policy.bloat_policy_enabled());
+    assert!(warn.policy.duplicate_helpers_enabled());
+    assert!(warn.policy.orphan_symbols_enabled());
+    assert_eq!(warn.policy.max_container_lines, Some(500));
+    assert_eq!(warn.policy.max_symbol_lines, Some(120));
+    assert_eq!(
+        warn.policy.effective_enforcement(),
+        sace_model::PolicyEnforcement::Warn
+    );
+
+    let error = RepoConfig::parse(
+        r#"
+[policy]
+enforcement = "error"
+duplicate_helpers = false
+orphan_symbols = true
+"#,
+    )
+    .expect("opt-in error policy");
+    assert!(error.policy.bloat_policy_enabled());
+    assert!(!error.policy.duplicate_helpers_enabled());
+    assert!(error.policy.orphan_symbols_enabled());
+    assert_eq!(
+        error.policy.effective_enforcement(),
+        sace_model::PolicyEnforcement::Error
+    );
+
+    assert_issue(
+        "[policy]\nenforcement = \"strict\"\n",
+        "policy",
+        "unknown variant",
+    );
+    assert_issue(
+        "[policy]\nmax_container_lines = 0\n",
+        "policy.max_container_lines",
+        "at least 1",
+    );
+    assert_issue(
+        "[policy]\nmax_symbol_lines = 0\n",
+        "policy.max_symbol_lines",
+        "at least 1",
+    );
+    let neg = issues("[policy]\nmax_container_lines = -5\n");
+    assert!(neg[0].contains("line 2"), "{neg:?}");
+}

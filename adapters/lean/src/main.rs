@@ -929,7 +929,7 @@ mod lean_sidecar {
                         .join(format!("sace-lean-{}-{number}", std::process::id()));
                     match fs::create_dir(&path) {
                         Ok(()) => {
-                            let path = path.canonicalize().map_err(|error| error.to_string())?;
+                            let path = sace_host::canonical_plain(&path).map_err(|error| error.to_string())?;
                             return Ok(Self {
                                 path,
                                 files: BTreeSet::new(),
@@ -1130,11 +1130,18 @@ mod lean_sidecar {
         impl Adapter {
             fn import(&mut self, method: &str, params: &Value) -> Result<Value, String> {
                 let root: PathBuf = field(params, "repo_root")?;
-                let root = root
-                    .canonicalize()
+                let root = sace_host::canonical_plain(&root)
                     .map_err(|e| format!("{}: {e}", root.display()))?;
                 let paths = if method == "import_files" {
-                    field(params, "paths").or_else(|_| field(params, "rel_paths"))?
+                    if params.get("files").is_some() {
+                        field(params, "files")?
+                    } else if params.get("paths").is_some() {
+                        field(params, "paths")?
+                    } else if params.get("rel_paths").is_some() {
+                        field(params, "rel_paths")?
+                    } else {
+                        return Err("missing files".to_string());
+                    }
                 } else {
                     source_files(&root)?.into_keys().collect::<Vec<String>>()
                 };
@@ -1144,7 +1151,7 @@ mod lean_sidecar {
                     if full.extension().and_then(std::ffi::OsStr::to_str) != Some("lean") {
                         continue;
                     }
-                    let full = full.canonicalize().map_err(|e| format!("{path}: {e}"))?;
+                    let full = sace_host::canonical_plain(&full).map_err(|e| format!("{path}: {e}"))?;
                     if !full.starts_with(&root) {
                         return Err(format!("Lean path escapes project root: {path}"));
                     }

@@ -117,7 +117,7 @@ impl Fixture {
     fn new(tag: &str) -> Self {
         let base = unique_tmp(&format!("pullmirror_{tag}"));
         fs::create_dir_all(&base).unwrap();
-        let base = fs::canonicalize(&base).unwrap();
+        let base = sace_host::canonical_plain(&base).unwrap();
         let origin = base.join("origin.git");
         fs::create_dir_all(&origin).unwrap();
         git(&origin, &["init", "-q", "--bare", "-b", "main"]);

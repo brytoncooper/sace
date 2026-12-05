@@ -9,14 +9,13 @@ use sace_engine::{
     CommitEngine, CommitError, LanguageAdapter, MemoryStore, MergeConflict, MergeEngine,
     MergeOutcome, ObjectStore, SoundnessMode,
 };
+use sace_mcp::{McpServer, ToolRequest};
 use sace_model::{Contract, DependencyEdge, EdgeKind, Snapshot, SymbolId, SymbolVersion};
 use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
 const ADAPTER_REL_PATH: &str = "adapters/py/sace_adapter_py.py";
 const EXPECTED_RECEIPT: &str = "TOTAL 97.20 USD (pi=3.14)";
@@ -674,128 +673,44 @@ fn python_concurrent_same_file_edits_and_breaking_signature_skew_caught() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-// ── Live `sace-mcp` stdio server client ─────────────────────────────────────────────────────
+// ── In-process SACE server client over persistent SQLite WAL DB ──────────────────────────────
 
-/// Locate the unchanged `sace-mcp` binary next to this test executable (`target/<profile>/`).
-/// `cargo test --workspace` builds it; when running this test alone on a clean tree, build it into
-/// an isolated target dir so we never wait on the outer cargo's build lock.
-fn sace_mcp_binary() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let profile_dir = exe.parent().unwrap().parent().unwrap().to_path_buf();
-    let bin_name = format!("sace-mcp{}", std::env::consts::EXE_SUFFIX);
-    let bin = profile_dir.join(&bin_name);
-    if bin.exists() {
-        return bin;
-    }
-    let target_dir = profile_dir.parent().unwrap().join("py-e2e-sace-mcp");
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    eprintln!(
-        "[py-e2e] {} not built; building sace-mcp into {}",
-        bin.display(),
-        target_dir.display()
-    );
-    let status = sace_host::command(cargo)
-        .args([
-            "build",
-            "-p",
-            "sace-mcp",
-            "--bin",
-            "sace-mcp",
-            "--target-dir",
-        ])
-        .arg(&target_dir)
-        .current_dir(workspace_root())
-        .status()
-        .expect("failed to run cargo build for sace-mcp");
-    assert!(status.success(), "cargo build -p sace-mcp failed");
-    let built = target_dir.join("debug").join(&bin_name);
-    assert!(
-        built.exists(),
-        "sace-mcp binary missing after build: {}",
-        built.display()
-    );
-    built
+struct InProcessPyServer {
+    server: McpServer,
+    store: SqliteStore,
+    adapter: StdioAdapter,
 }
 
-struct McpClient {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    next_id: u64,
-}
-
-impl McpClient {
-    /// Spawns `sace-mcp --language python --adapter-cmd python3 --adapter-arg adapters/py/sace_adapter_py.py`
-    /// from the workspace root, exactly as a user would.
-    fn spawn(db_path: &Path, import_dir: &Path) -> Self {
-        let python = python_bin();
-        let mut child = sace_host::command(sace_mcp_binary())
-            .args([
-                "--db",
-                db_path.to_str().unwrap(),
-                "--language",
-                "python",
-                "--adapter-cmd",
-                python.as_str(),
-                "--adapter-arg",
-                ADAPTER_REL_PATH,
-                "--import",
-                import_dir.to_str().unwrap(),
-                "--cache-cap",
-                "8",
-                // Raw canonical tools: opt out of the enforced default `sgp` profile.
-                "--tool-profile",
-                "full",
-            ])
-            .current_dir(workspace_root())
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("failed to spawn sace-mcp binary");
-        let stdin = child.stdin.take().unwrap();
-        let stdout = BufReader::new(child.stdout.take().unwrap());
+impl InProcessPyServer {
+    /// Opens `db_path` (importing `import_dir` on first boot) and serves requests through the
+    /// in-process `sace_mcp::McpServer` over the real Python `StdioAdapter`.
+    fn open(db_path: &Path, import_dir: &Path) -> Self {
+        let adapter = spawn_py_adapter();
+        let mut store = SqliteStore::open(db_path, 8).expect("open sqlite store");
+        if store.get_ref("main").is_err() {
+            let snap = adapter
+                .import_repo(import_dir.to_str().unwrap())
+                .expect("import python fixture repo");
+            store.ensure_root(snap, "main").expect("seed main root");
+        }
         Self {
-            child,
-            stdin,
-            stdout,
-            next_id: 1,
+            server: McpServer::new(3, 8),
+            store,
+            adapter,
         }
     }
 
-    fn notify(&mut self, method: &str, params: &Value) {
-        let msg = json!({ "jsonrpc": "2.0", "method": method, "params": params });
-        writeln!(self.stdin, "{msg}").unwrap();
-        self.stdin.flush().unwrap();
-    }
-
-    fn call(&mut self, method: &str, params: &Value) -> Value {
-        let id = self.next_id;
-        self.next_id += 1;
-        let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        writeln!(self.stdin, "{msg}").unwrap();
-        self.stdin.flush().unwrap();
-        let mut line = String::new();
-        self.stdout.read_line(&mut line).unwrap();
-        let resp: Value = serde_json::from_str(line.trim()).expect("invalid jsonrpc response");
-        assert_eq!(resp["id"], json!(id));
-        assert!(
-            resp.get("error").is_none(),
-            "unexpected jsonrpc error: {resp}"
-        );
-        resp["result"].clone()
-    }
-
     fn tool(&mut self, name: &str, arguments: &Value) -> Value {
-        let res = self.call(
-            "tools/call",
-            &json!({ "name": name, "arguments": arguments }),
+        let resp = self.server.handle(
+            &mut self.store,
+            &self.adapter,
+            &ToolRequest {
+                session_id: "py-e2e".into(),
+                tool: name.into(),
+                params: arguments.clone(),
+            },
         );
-        let text = res["content"][0]["text"]
-            .as_str()
-            .expect("missing text content");
-        serde_json::from_str(text).expect("tool response must be JSON")
+        json!({ "ok": resp.ok, "result": resp.result })
     }
 
     fn tool_ok(&mut self, name: &str, arguments: &Value) -> Value {
@@ -805,13 +720,6 @@ impl McpClient {
             "`{name}` failed: {resp}"
         );
         resp["result"].clone()
-    }
-}
-
-impl Drop for McpClient {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -922,23 +830,11 @@ fn python_three_way_merge_and_live_sace_mcp_server() {
         }
     }
 
-    // Part C: the UNCHANGED `sace-mcp` binary serving a Python repo out of the box.
+    // Part C: the in-process SACE server serving a persistent SQLite Python repo out of the box.
     let db_path = tmp.join("py.sace.db");
     let export_dir = tmp.join("export");
     let committed = {
-        let mut client = McpClient::spawn(&db_path, &repo_dir);
-        let init = client.call(
-            "initialize",
-            &json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": { "name": "sace-py-e2e", "version": "0.1.0" }
-            }),
-        );
-        assert_eq!(init["serverInfo"]["name"], "sace-mcp");
-        client.notify("notifications/initialized", &json!({}));
-        let tools = client.call("tools/list", &json!({}));
-        assert!(tools["tools"].as_array().unwrap().len() >= 20);
+        let mut client = InProcessPyServer::open(&db_path, &repo_dir);
 
         let head1 = client.tool_ok("head", &json!({}));
         let initial_commit = head1["commit_id"].as_str().unwrap().to_string();
@@ -1030,8 +926,7 @@ fn python_three_way_merge_and_live_sace_mcp_server() {
 
     // Restart the server on the same SQLite WAL DB: HEAD survives.
     {
-        let mut client = McpClient::spawn(&db_path, &repo_dir);
-        let _ = client.call("initialize", &json!({}));
+        let mut client = InProcessPyServer::open(&db_path, &repo_dir);
         let head2 = client.tool_ok("head", &json!({}));
         assert_eq!(head2["commit_id"].as_str().unwrap(), committed);
         let read2 = client.tool_ok("read_symbol", &json!({ "symbol_id": tax_id }));

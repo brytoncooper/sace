@@ -23,14 +23,14 @@ const STACK_END: &str = "<!-- sace-stack:end -->";
 /// Resolved paths must stay inside the repository, and templates may be at most 64 KiB.
 #[must_use]
 pub fn discover_pr_template(repo_root: &Path) -> Option<String> {
-    let root = repo_root.canonicalize().ok()?;
+    let root = sace_host::canonical_plain(repo_root).ok()?;
     TEMPLATE_PATHS
         .iter()
         .find_map(|relative| read_template(&root, relative))
 }
 
 fn read_template(root: &Path, relative: &str) -> Option<String> {
-    let path = root.join(relative).canonicalize().ok()?;
+    let path = sace_host::canonical_plain(&root.join(relative)).ok()?;
     if !path.starts_with(root) {
         return None;
     }
@@ -285,8 +285,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn discovery_rejects_symlinks_escaping_the_root() -> std::io::Result<()> {
-        use std::os::unix::fs::symlink;
-
         let sandbox = crate::scratch_dir("pr-template-symlink");
         let root = sandbox.join("repo");
         let outside = sandbox.join("repo-other");
@@ -295,14 +293,14 @@ mod tests {
         fs::write(outside.join("pull_request_template.md"), "private")?;
         fs::write(root.join("pull_request_template.md"), "fallback")?;
 
-        symlink(&outside, root.join(".github"))?;
+        sace_host::link_any(&outside, &root.join(".github"))?;
         assert_eq!(discover_pr_template(&root).as_deref(), Some("fallback"));
 
         fs::remove_file(root.join(".github"))?;
         fs::create_dir(root.join(".github"))?;
-        symlink(
-            outside.join("pull_request_template.md"),
-            root.join(".github/pull_request_template.md"),
+        sace_host::link_any(
+            &outside.join("pull_request_template.md"),
+            &root.join(".github/pull_request_template.md"),
         )?;
         assert_eq!(discover_pr_template(&root).as_deref(), Some("fallback"));
         fs::remove_dir_all(sandbox)

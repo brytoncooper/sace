@@ -169,7 +169,7 @@ async fn healthy_server_passes_every_runtime_check_through_a_fresh_proxy() {
         names,
         [
             "server",
-            "mcp",
+            "sgp",
             "token",
             "git",
             "repo_root",
@@ -184,7 +184,7 @@ async fn healthy_server_passes_every_runtime_check_through_a_fresh_proxy() {
     // No sace.toml in the repo: `repo_config` is `ok` (auto-detection).
     for name in [
         "server",
-        "mcp",
+        "sgp",
         "token",
         "repo_root",
         "adapters",
@@ -258,7 +258,7 @@ async fn unreachable_server_or_revoked_token_fails_fast() {
     let (code, report) = doctor(&dead, &token, &["--timeout-ms", "5000"]).await;
     assert_eq!(code, 1, "{report:#}");
     assert_eq!(status_of(&report, "server"), "fail");
-    assert_eq!(status_of(&report, "mcp"), "skip");
+    assert_eq!(status_of(&report, "sgp"), "skip");
 
     // The server refuses these before it can attribute the request (`"id": null` replies):
     // the doctor reports the refusal itself, never a timeout waiting for a reply.
@@ -272,7 +272,7 @@ async fn unreachable_server_or_revoked_token_fails_fast() {
         let (code, report) = doctor(&server.url, bad_token, &["--timeout-ms", "20000"]).await;
         assert_eq!(code, 1, "{report:#}");
         assert_eq!(status_of(&report, "server"), "ok");
-        assert_eq!(status_of(&report, "mcp"), "fail", "{report:#}");
+        assert_eq!(status_of(&report, "sgp"), "fail", "{report:#}");
         let detail = report["checks"][1]["detail"].as_str().unwrap();
         assert!(
             !detail.contains("no reply"),

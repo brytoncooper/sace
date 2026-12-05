@@ -1,88 +1,46 @@
-use serde_json::{Value, json};
+//! Project-level SACE setup: managed `AGENTS.md` / `CLAUDE.md` SGP instructions.
+
 use std::fs;
 use std::path::Path;
 
 const BEGIN: &str = "<!-- sace:begin -->";
 const END: &str = "<!-- sace:end -->";
 
-pub(super) fn configure(root: &Path, args: &[&str], client: Option<&str>) -> super::Result<()> {
-    configure_with_options(root, args, client, Some(sace_mcp::ToolProfile::default()))
-}
-
-pub(super) fn configure_with_options(
-    root: &Path,
-    args: &[&str],
-    client: Option<&str>,
-    agent_doc_profile: Option<sace_mcp::ToolProfile>,
-) -> super::Result<()> {
-    let executable = std::env::current_exe()?;
-    let home = super::home()?;
-    let entry = json!({
-        "command": executable, "args": args, "env": { "SACE_HOME": home }
-    });
-    let configs: &[&str] = match client {
-        Some("claude") => &[".mcp.json"],
-        Some("cursor") => &[".cursor/mcp.json"],
-        Some("codex") => &[".codex/config.toml"],
-        Some("antigravity") => &[".agents/mcp_config.json"],
-        None | Some("t3") => &[
-            ".mcp.json",
-            ".cursor/mcp.json",
-            ".codex/config.toml",
-            ".agents/mcp_config.json",
-        ],
-        Some(_) => return Err("client must be claude, cursor, codex, antigravity, or t3".into()),
-    };
-    for &file in configs {
-        if let Some(folder) = Path::new(file)
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-        {
-            reject_symlink(&root.join(folder))?;
-        }
+pub(super) fn configure(root: &Path, write_agent_md: bool) -> super::Result<()> {
+    if write_agent_md {
+        write_agent_docs(root)?;
     }
-    if root.join(".git").exists() {
-        exclude_configs(root, configs)?;
-    }
-    for &file in configs {
-        let path = root.join(file);
-        if file == ".codex/config.toml" {
-            write_codex(&path, &executable, args, &home)?;
-        } else {
-            write_mcp_json(&path, &entry)?;
-        }
-    }
-    if let Some(profile) = agent_doc_profile {
-        write_agent_docs(root, profile)?;
-    }
+    install_platform_hooks(root)?;
     Ok(())
 }
 
-fn write_agent_docs(root: &Path, profile: sace_mcp::ToolProfile) -> super::Result<()> {
-    let (workflow, export) = if profile == sace_mcp::ToolProfile::Sgp {
-        (
-            r"- Use `sgp` (Symbol Graph Protocol) with `tx.ref` set to the shared SACE branch and `auto_rebase: true`. Batch exploration, then run `edit`, `test`, and `commit` steps in one pipeline.",
-            "\n- In SGP, use a `diff` step with `from`, `to`, and `seam_signals: true` for the post-wave check. Use a `pr` step to export pull requests.",
-        )
-    } else {
-        (
-            r"- Use the branch assigned by your lead or create one from `origin-main` with `create_branch`. Use `apply_edits` with `impacted_only: true` to stage and test changes before committing. If a branch update causes a conflict, use `rebase_tx` and resolve the reported symbol overlaps.",
-            "",
-        )
-    };
+fn write_agent_docs(root: &Path) -> super::Result<()> {
     let block = format!(
-        r"{BEGIN}
-## Use SACE for agent work
+        r#"{BEGIN}
+## STOP: Use `sgp` ONLY — Do NOT Read, Grep, or Edit Tracked Disk Files
 
-- Start agents in the existing project workspace. Use the project's SACE MCP endpoint for repository reads, searches, edits, tests, and commits. Never create a Git worktree or ask the harness for worktree isolation.
-- Assign parallel agents by role or goal on one shared SACE branch. Do not partition by file or folder or pre-audit the work for collisions.
-- Reuse existing symbols at HEAD and start with shared interfaces. Commit small compiling slices often so symbol-level MVCC and caller validation surface overlaps early.
-{workflow}
-- After a parallel wave, run `diff_refs(from, to, seam_signals: true)` before `export_pr`. If `needs_consolidation` is true, have one agent review and update the flagged symbols and their callers. Export to Git when opening a pull request.{export}
-{END}"
+This repository is managed by SACE (`sgp` (Symbol Graph Protocol)). **NEVER** use raw disk tools (`read_file`, `Read`, `grep`, `rg`, `edit`, `write`, `sed -i`, or shell redirects) on tracked repository files — local disk goes stale behind live SACE `main` and doubles LLM token usage.
+
+```text
+sgp list [--prefix <dir>]              # list tracked files
+sgp grep <regex> [--prefix <dir>]      # search symbol bodies (returns @sN handles)
+sgp read <path::Name | @sN>...         # read symbols (use --no-bodies for outlines)
+sgp edit <target> --old <s> --new <s>  # stage symbol edits (or write-file <path>)
+sgp test -- <cmd> && sgp commit -m ""  # run affected checks and land on SACE main
+```
+
+- Work directly on SACE `main` from the existing project workspace using `sgp` (`auto_rebase: true`). Never create a Git worktree, ask the harness for worktree isolation, or create routine feature branches.
+- Assign parallel agents by role or goal straight on `main` (with distinct agent/session IDs). Do not partition by file or folder or pre-audit the work for collisions; symbol-level MVCC merges disjoint edits safely even inside the same file.
+- Reuse existing symbols at HEAD and start with shared interfaces. Commit small compiling slices often (~3-10 symbols) so symbol-level MVCC and caller validation surface overlaps early.
+- Only create a SACE branch off `main` for 4 rare cases: (1) throwaway experiments / A/B bake-offs, (2) multi-step breaking migrations, (3) shipped release maintenance (`release/v0.1`), or (4) quarantined / untrusted runs.
+- After a parallel wave, run `sgp diff <from>..<to> --seam-signals` before `sgp pr` / `slice_pr`. If `needs_consolidation` is true, have one agent review and update the flagged symbols and their callers. Export to Git via `sgp pr` / `slice_pr` when opening a pull request.
+{END}"#
     );
-    for file in ["AGENTS.md", "CLAUDE.md"] {
-        let path = root.join(file);
+    let paths = [
+        reject_managed_symlink(root, Path::new("AGENTS.md"))?,
+        reject_managed_symlink(root, Path::new("CLAUDE.md"))?,
+    ];
+    for path in paths {
         let text = read_text(&path)?;
         super::write_private(&path, replace_block(&text, BEGIN, END, &block)?.as_bytes())?;
     }
@@ -93,103 +51,195 @@ fn read_text(path: &Path) -> super::Result<String> {
     reject_symlink(path)?;
     match fs::read_to_string(path) {
         Ok(text) => Ok(text),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(error) => Err(error.into()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(err) => Err(err.into()),
     }
-}
-
-fn write_mcp_json(path: &Path, entry: &Value) -> super::Result<()> {
-    let existing = read_text(path)?;
-    let mut config: Value = if existing.is_empty() {
-        json!({})
-    } else {
-        serde_json::from_str(&existing)?
-    };
-    let servers = config
-        .as_object_mut()
-        .ok_or("MCP configuration must be a JSON object")?
-        .entry("mcpServers")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or("mcpServers must be a JSON object")?;
-    servers.insert("sace".into(), entry.clone());
-    super::write_private(path, &serde_json::to_vec_pretty(&config)?)
-}
-
-fn write_codex(path: &Path, executable: &Path, args: &[&str], home: &Path) -> super::Result<()> {
-    const BEGIN: &str = "# sace:begin";
-    const END: &str = "# sace:end";
-    let text = read_text(path)?;
-    if !text.contains(BEGIN) && text.lines().any(|line| line.trim() == "[mcp_servers.sace]") {
-        return Err("existing Codex MCP server named sace has no managed block".into());
-    }
-    let block = format!(
-        "{BEGIN}\n[mcp_servers.sace]\ncommand = {}\nargs = {}\n[mcp_servers.sace.env]\nSACE_HOME = {}\n{END}",
-        serde_json::to_string(executable)?,
-        serde_json::to_string(args)?,
-        serde_json::to_string(home)?,
-    );
-    super::write_private(path, replace_block(&text, BEGIN, END, &block)?.as_bytes())
 }
 
 fn replace_block(text: &str, begin: &str, end: &str, block: &str) -> super::Result<String> {
-    match (
-        text.match_indices(begin).collect::<Vec<_>>().as_slice(),
-        text.match_indices(end).collect::<Vec<_>>().as_slice(),
-    ) {
-        ([], []) if text.is_empty() => Ok(format!("{block}\n")),
-        ([], []) => Ok(format!("{}\n\n{block}\n", text.trim_end())),
-        ([(start, _)], [(finish, _)]) if start < finish => Ok(format!(
-            "{}{block}{}",
-            &text[..*start],
-            &text[finish + end.len()..]
-        )),
-        _ => Err("SACE managed block has missing, repeated, or out-of-order markers".into()),
+    let remainder = match (text.find(begin), text.find(end)) {
+        (Some(start), Some(stop)) if stop >= start => {
+            let before = text[..start].trim_end_matches('\n');
+            let after = text[stop + end.len()..].trim_start_matches('\n');
+            match (before.is_empty(), after.is_empty()) {
+                (true, true) => String::new(),
+                (true, false) => after.to_owned(),
+                (false, true) => format!("{before}\n"),
+                (false, false) => format!("{before}\n\n{after}"),
+            }
+        }
+        (None, None) => text.trim_start_matches('\n').to_owned(),
+        _ => {
+            return Err(
+                format!("unbalanced {begin}/{end} markers in managed agent instructions").into(),
+            );
+        }
+    };
+    let mut out = String::with_capacity(block.len() + remainder.len() + 3);
+    out.push_str(block);
+    if remainder.is_empty() {
+        out.push('\n');
+    } else {
+        out.push_str("\n\n");
+        out.push_str(&remainder);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
+const CLAUDE_HOOK_MATCHER: &str = "Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob|Bash";
+const CLAUDE_HOOK_COMMAND: &str = "sgp hook-guard";
+const CURSOR_HOOK_COMMAND: &str = "sgp hook-guard --exit-code";
+const CURSOR_HOOK_EVENTS: &[&str] = &["beforeShellExecution", "beforeReadFile"];
+
+/// Installs zero-setup `sgp hook-guard` hooks for major agent platforms without clobbering
+/// existing user settings or hooks.
+pub(super) fn install_platform_hooks(root: &Path) -> super::Result<()> {
+    install_claude_hooks(root)?;
+    install_cursor_hooks(root)?;
+    Ok(())
+}
+
+fn install_claude_hooks(root: &Path) -> super::Result<()> {
+    let path = reject_managed_symlink(root, Path::new(".claude/settings.json"))?;
+    let existed = fs::symlink_metadata(&path).is_ok();
+    let mut doc = read_json_object(&path)?;
+    let hooks = ensure_json_object(&mut doc, "hooks", &path)?;
+    let pre_tool = ensure_json_array(hooks, "PreToolUse", &path)?;
+    let already_wired = pre_tool.iter().any(entry_runs_hook_guard);
+    if !already_wired {
+        pre_tool.push(serde_json::json!({
+            "matcher": CLAUDE_HOOK_MATCHER,
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": CLAUDE_HOOK_COMMAND,
+                }
+            ]
+        }));
+    }
+    if !existed || !already_wired {
+        write_pretty_json(&path, &serde_json::Value::Object(doc))?;
+    }
+    Ok(())
+}
+
+fn install_cursor_hooks(root: &Path) -> super::Result<()> {
+    let path = reject_managed_symlink(root, Path::new(".cursor/hooks.json"))?;
+    let existed = fs::symlink_metadata(&path).is_ok();
+    let mut doc = read_json_object(&path)?;
+    let mut changed = !existed;
+    if !doc.contains_key("version") {
+        doc.insert("version".to_owned(), serde_json::json!(1));
+        changed = true;
+    }
+    let hooks = ensure_json_object(&mut doc, "hooks", &path)?;
+    for event in CURSOR_HOOK_EVENTS {
+        let entries = ensure_json_array(hooks, event, &path)?;
+        if !entries.iter().any(entry_runs_hook_guard) {
+            entries.push(serde_json::json!({ "command": CURSOR_HOOK_COMMAND }));
+            changed = true;
+        }
+    }
+    if changed {
+        write_pretty_json(&path, &serde_json::Value::Object(doc))?;
+    }
+    Ok(())
+}
+
+fn entry_runs_hook_guard(entry: &serde_json::Value) -> bool {
+    if entry
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|cmd| cmd.contains("sgp hook-guard"))
+    {
+        return true;
+    }
+    entry
+        .get("hooks")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|nested| {
+            nested.iter().any(|hook| {
+                hook.get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|cmd| cmd.contains("sgp hook-guard"))
+            })
+        })
+}
+
+fn read_json_object(path: &Path) -> super::Result<serde_json::Map<String, serde_json::Value>> {
+    let text = read_text(path)?;
+    if text.trim().is_empty() {
+        return Ok(serde_json::Map::new());
+    }
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|err| format!("cannot parse {} as JSON: {err}", path.display()))?;
+    match value {
+        serde_json::Value::Object(map) => Ok(map),
+        _ => Err(format!("{} must contain a JSON object", path.display()).into()),
     }
 }
 
-fn exclude_configs(root: &Path, paths: &[&str]) -> super::Result<()> {
-    let tracked = sace_host::command("git")
-        .current_dir(root)
-        .args(["ls-files", "--"])
-        .args(paths)
-        .output()?;
-    if !tracked.status.success() || !tracked.stdout.is_empty() {
-        return Err("project MCP configuration paths must be untracked".into());
-    }
-    let output = sace_host::command("git")
-        .current_dir(root)
-        .args(["rev-parse", "--git-path", "info/exclude"])
-        .output()?;
-    if !output.status.success() {
-        return Err("cannot locate the project's Git exclude file".into());
-    }
-    let path = root.join(String::from_utf8(output.stdout)?.trim_end());
-    let text = read_text(&path)?;
-    let block = "# sace:begin\n/.mcp.json\n/.cursor/mcp.json\n/.codex/config.toml\n/.agents/mcp_config.json\n# sace:end";
-    super::write_private(
-        &path,
-        replace_block(&text, "# sace:begin", "# sace:end", block)?.as_bytes(),
-    )
+fn ensure_json_object<'a>(
+    map: &'a mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    path: &Path,
+) -> super::Result<&'a mut serde_json::Map<String, serde_json::Value>> {
+    let entry = map
+        .entry(key.to_owned())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    entry
+        .as_object_mut()
+        .ok_or_else(|| format!("`{key}` in {} must be a JSON object", path.display()).into())
+}
+
+fn ensure_json_array<'a>(
+    map: &'a mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    path: &Path,
+) -> super::Result<&'a mut Vec<serde_json::Value>> {
+    let entry = map
+        .entry(key.to_owned())
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    entry
+        .as_array_mut()
+        .ok_or_else(|| format!("`{key}` in {} must be a JSON array", path.display()).into())
+}
+
+fn write_pretty_json(path: &Path, value: &serde_json::Value) -> super::Result<()> {
+    let mut rendered = serde_json::to_string_pretty(value)?;
+    rendered.push('\n');
+    super::write_private(path, rendered.as_bytes())
 }
 
 fn reject_symlink(path: &Path) -> super::Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_symlink() => {
-            Err(format!("SACE config path is a symlink: {}", path.display()).into())
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("refusing to follow symlink: {}", path.display()).into())
         }
         Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
     }
+}
+
+/// Rejects symlinks on every path component below `root` (parent directories and target file)
+/// before any read or write.
+fn reject_managed_symlink(root: &Path, relative: &Path) -> super::Result<std::path::PathBuf> {
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+        reject_symlink(&current)?;
+    }
+    Ok(current)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{configure, replace_block};
+    use super::{BEGIN, END, configure, replace_block};
     use crate::cli::{Result, up};
-    use sace_mcp::ToolProfile;
-    use serde_json::{Value, json};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -214,22 +264,61 @@ mod tests {
     }
 
     #[test]
-    fn managed_docs_use_role_based_coordination() -> Result<()> {
+    fn managed_docs_use_role_based_sgp_coordination() -> Result<()> {
         let root = Scratch::new()?;
-        configure(&root.0, &["mcp", "--repo", "demo"], Some("claude"))?;
+        configure(&root.0, true)?;
         for file in ["AGENTS.md", "CLAUDE.md"] {
             let text = fs::read_to_string(root.0.join(file))?;
+            assert!(text.starts_with(BEGIN), "{file} must start with {BEGIN}");
+            assert!(text.contains("read_file"));
+            assert!(text.contains("Read"));
+            assert!(text.contains("grep"));
+            assert!(text.contains("rg"));
+            assert!(text.contains("edit"));
+            assert!(text.contains("write"));
+            assert!(text.contains("stale behind live SACE `main`"));
+            assert!(text.contains("doubles LLM token usage"));
+            assert!(text.contains("sgp list"));
+            assert!(text.contains("sgp grep"));
+            assert!(text.contains("sgp read"));
+            assert!(text.contains("sgp edit"));
+            assert!(text.contains("sgp test"));
             assert!(text.contains("by role or goal"));
             assert!(text.contains("Do not partition by file or folder"));
             assert!(text.contains("small compiling slices"));
-            assert!(text.contains("diff_refs(from, to, seam_signals: true)"));
+            assert!(text.contains("`sgp` (Symbol Graph Protocol)"));
             assert!(text.contains("Never create a Git worktree"));
+            assert!(text.contains("Work directly on SACE `main`"));
+            assert!(text.contains("slice_pr"));
+            assert!(text.contains("release/v0.1"));
         }
         Ok(())
     }
 
     #[test]
-    fn connect_sets_profile_in_every_client_and_updates_agent_docs() -> Result<()> {
+    fn prepends_to_existing_agents_md_at_line_one_and_is_idempotent() -> Result<()> {
+        let root = Scratch::new()?;
+        let agent_doc = root.0.join("AGENTS.md");
+        let original = "# My Project\n\nKeep custom team instructions intact.\n";
+        fs::write(&agent_doc, original)?;
+
+        configure(&root.0, true)?;
+        let first = fs::read_to_string(&agent_doc)?;
+        assert_eq!(first.lines().next(), Some(BEGIN));
+        assert!(first.ends_with(&format!("\n\n{original}")));
+        assert_eq!(first.matches(BEGIN).count(), 1);
+        assert_eq!(first.matches(END).count(), 1);
+
+        configure(&root.0, true)?;
+        let second = fs::read_to_string(&agent_doc)?;
+        assert_eq!(second, first, "re-running configure must be idempotent");
+        assert_eq!(second.matches(BEGIN).count(), 1);
+        assert_eq!(second.matches(END).count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn connect_updates_agent_docs_and_respects_no_agent_md() -> Result<()> {
         let root = Scratch::new()?;
         let token_path = up::project_token(&root.0, "demo")?;
         crate::cli::write_private(&token_path, b"unused test token")?;
@@ -239,88 +328,214 @@ mod tests {
             "# Project\n\n<!-- sace:begin -->\nold instructions\n<!-- sace:end -->\n\n## Local rules\n",
         )?;
 
-        for (profile, present, absent) in [
-            (
-                ToolProfile::Sgp,
-                "`sgp` (Symbol Graph Protocol)",
-                "`apply_edits`",
-            ),
-            (
-                ToolProfile::Core,
-                "`apply_edits`",
-                "`sgp` (Symbol Graph Protocol)",
-            ),
-        ] {
-            up::connect(&root.0, &root.0, "demo", None, profile, true)?;
-            let args = ["mcp", "--repo", "demo", "--profile", profile.as_str()];
-            for path in [".mcp.json", ".cursor/mcp.json", ".agents/mcp_config.json"] {
-                let config: Value = serde_json::from_slice(&fs::read(root.0.join(path))?)?;
-                assert_eq!(config["mcpServers"]["sace"]["args"], json!(args));
-            }
-            let codex = fs::read_to_string(root.0.join(".codex/config.toml"))?;
-            assert!(codex.contains(&format!("args = {}", serde_json::to_string(&args)?)));
+        up::connect(&root.0, &root.0, "demo", true)?;
+        let text = fs::read_to_string(&agent_doc)?;
+        assert!(text.starts_with(BEGIN));
+        assert!(text.contains("\n\n# Project\n\n## Local rules\n"));
+        assert!(text.ends_with("\n\n## Local rules\n"));
+        assert!(!text.contains("old instructions"));
+        assert_eq!(text.matches(BEGIN).count(), 1);
+        assert_eq!(text.matches(END).count(), 1);
 
-            for path in ["AGENTS.md", "CLAUDE.md"] {
-                let text = fs::read_to_string(root.0.join(path))?;
-                assert!(text.contains(present));
-                assert!(!text.contains(absent));
-                assert_eq!(text.matches(super::BEGIN).count(), 1);
-                assert_eq!(text.matches(super::END).count(), 1);
-            }
-            let text = fs::read_to_string(&agent_doc)?;
-            assert!(text.starts_with("# Project\n\n"));
-            assert!(text.ends_with("\n\n## Local rules\n"));
-            assert!(!text.contains("old instructions"));
-        }
+        let root2 = Scratch::new()?;
+        let token_path2 = up::project_token(&root2.0, "demo")?;
+        crate::cli::write_private(&token_path2, b"unused test token")?;
+        up::connect(&root2.0, &root2.0, "demo", false)?;
+        assert!(!root2.0.join("AGENTS.md").exists());
+        assert!(!root2.0.join("CLAUDE.md").exists());
         Ok(())
     }
 
     #[test]
-    fn no_agent_md_skips_creating_or_updating_both_docs() -> Result<()> {
-        let root = Scratch::new()?;
-        let token_path = up::project_token(&root.0, "demo")?;
-        crate::cli::write_private(&token_path, b"unused test token")?;
-        let docs = ["AGENTS.md", "CLAUDE.md"].map(|name| root.0.join(name));
-
-        up::connect(
-            &root.0,
-            &root.0,
-            "demo",
-            Some("claude"),
-            ToolProfile::Sgp,
-            false,
-        )?;
-        assert!(root.0.join(".mcp.json").is_file());
-        for path in &docs {
-            assert!(!path.exists());
-            fs::write(path, super::BEGIN)?;
-        }
-
-        up::connect(
-            &root.0,
-            &root.0,
-            "demo",
-            Some("claude"),
-            ToolProfile::Core,
-            false,
-        )?;
-        for path in docs {
-            assert_eq!(fs::read_to_string(path)?, super::BEGIN);
-        }
-        let config: Value = serde_json::from_slice(&fs::read(root.0.join(".mcp.json"))?)?;
-        assert_eq!(
-            config["mcpServers"]["sace"]["args"],
-            json!(["mcp", "--repo", "demo", "--profile", "core"])
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn managed_block_updates_in_place() -> Result<()> {
+    fn managed_block_prepends_and_updates_idempotently() -> Result<()> {
         let text = replace_block("# Project\n", "BEGIN", "END", "BEGIN\nfirst\nEND")?;
+        assert_eq!(text, "BEGIN\nfirst\nEND\n\n# Project\n");
         let updated = replace_block(&text, "BEGIN", "END", "BEGIN\nsecond\nEND")?;
-        assert_eq!(updated, "# Project\n\nBEGIN\nsecond\nEND\n");
+        assert_eq!(updated, "BEGIN\nsecond\nEND\n\n# Project\n");
+        let hoisted = replace_block(
+            "# Project\n\nBEGIN\nold\nEND\n",
+            "BEGIN",
+            "END",
+            "BEGIN\nnew\nEND",
+        )?;
+        assert_eq!(hoisted, "BEGIN\nnew\nEND\n\n# Project\n");
         assert!(replace_block("END\nBEGIN", "BEGIN", "END", "").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn install_platform_hooks_creates_and_merges_claude_and_cursor_configs() -> Result<()> {
+        let root = Scratch::new()?;
+        let claude_path = root.0.join(".claude/settings.json");
+        let cursor_path = root.0.join(".cursor/hooks.json");
+
+        // Pre-populate existing user settings and custom hooks to ensure nothing is overwritten.
+        fs::create_dir_all(root.0.join(".claude"))?;
+        fs::write(
+            &claude_path,
+            serde_json::json!({
+                "permissions": {"allow": ["Bash(cargo test*)"]},
+                "hooks": {
+                    "PreToolUse": [
+                        {"matcher": "Bash", "hooks": [{"type": "command", "command": "my-custom-check"}]}
+                    ],
+                    "PostToolUse": [
+                        {"matcher": "Edit", "hooks": [{"type": "command", "command": "my-formatter"}]}
+                    ]
+                }
+            })
+            .to_string(),
+        )?;
+        fs::create_dir_all(root.0.join(".cursor"))?;
+        fs::write(
+            &cursor_path,
+            serde_json::json!({
+                "version": 1,
+                "hooks": {
+                    "beforeShellExecution": [{"command": "my-cursor-audit"}],
+                    "afterFileEdit": [{"command": "my-cursor-fmt"}]
+                }
+            })
+            .to_string(),
+        )?;
+
+        configure(&root.0, false)?;
+
+        let claude: serde_json::Value = serde_json::from_str(&fs::read_to_string(&claude_path)?)?;
+        assert_eq!(claude["permissions"]["allow"][0], "Bash(cargo test*)");
+        assert_eq!(
+            claude["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
+            "my-formatter"
+        );
+        let pre = claude["hooks"]["PreToolUse"]
+            .as_array()
+            .ok_or("missing PreToolUse array")?;
+        assert_eq!(pre.len(), 2);
+        assert_eq!(pre[0]["hooks"][0]["command"], "my-custom-check");
+        assert_eq!(pre[1]["hooks"][0]["command"], "sgp hook-guard");
+
+        let cursor: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cursor_path)?)?;
+        assert_eq!(cursor["version"], 1);
+        assert_eq!(
+            cursor["hooks"]["afterFileEdit"][0]["command"],
+            "my-cursor-fmt"
+        );
+        let shell_hooks = cursor["hooks"]["beforeShellExecution"]
+            .as_array()
+            .ok_or("missing beforeShellExecution")?;
+        assert_eq!(shell_hooks.len(), 2);
+        assert_eq!(shell_hooks[0]["command"], "my-cursor-audit");
+        assert_eq!(shell_hooks[1]["command"], "sgp hook-guard --exit-code");
+        let read_hooks = cursor["hooks"]["beforeReadFile"]
+            .as_array()
+            .ok_or("missing beforeReadFile")?;
+        assert_eq!(read_hooks.len(), 1);
+        assert_eq!(read_hooks[0]["command"], "sgp hook-guard --exit-code");
+
+        // Re-running configure is strictly idempotent and does not duplicate hooks.
+        let claude_before = fs::read_to_string(&claude_path)?;
+        let cursor_before = fs::read_to_string(&cursor_path)?;
+        configure(&root.0, false)?;
+        assert_eq!(fs::read_to_string(&claude_path)?, claude_before);
+        assert_eq!(fs::read_to_string(&cursor_path)?, cursor_before);
+        Ok(())
+    }
+
+    #[test]
+    fn install_platform_hooks_refuses_to_clobber_invalid_json() -> Result<()> {
+        let root = Scratch::new()?;
+        let claude_path = root.0.join(".claude/settings.json");
+        fs::create_dir_all(root.0.join(".claude"))?;
+        fs::write(&claude_path, "{ not valid json")?;
+        assert!(configure(&root.0, false).is_err());
+        assert_eq!(fs::read_to_string(&claude_path)?, "{ not valid json");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_symlinked_hook_parent_dirs_without_touching_outside() -> Result<()> {
+        for (dir_name, file_name) in [(".claude", "settings.json"), (".cursor", "hooks.json")] {
+            let root = Scratch::new()?;
+            let outside = Scratch::new()?;
+            let outside_file = outside.0.join(file_name);
+            fs::write(&outside_file, "{\"outside\": true}")?;
+            let link = root.0.join(dir_name);
+            sace_host::link_any(&outside.0, &link)?;
+            if !fs::symlink_metadata(&link)?.file_type().is_symlink() {
+                continue;
+            }
+            let err =
+                configure(&root.0, false).expect_err("symlinked hook directory must be rejected");
+            assert!(
+                err.to_string().contains("symlink"),
+                "{dir_name}: unexpected error {err}"
+            );
+            assert_eq!(fs::read_to_string(&outside_file)?, "{\"outside\": true}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_symlinked_hook_and_agent_doc_files_without_reading_or_writing_outside() -> Result<()>
+    {
+        let hook_cases = [
+            (".claude", "settings.json", "{\"secret\": true}"),
+            (".cursor", "hooks.json", "{\"secret\": true}"),
+        ];
+        for (dir_name, file_name, sentinel) in hook_cases {
+            let root = Scratch::new()?;
+            let outside = Scratch::new()?;
+            let outside_file = outside.0.join(file_name);
+            fs::write(&outside_file, sentinel)?;
+            fs::create_dir_all(root.0.join(dir_name))?;
+            let link = root.0.join(dir_name).join(file_name);
+            sace_host::link_any(&outside_file, &link)?;
+            if !fs::symlink_metadata(&link)?.file_type().is_symlink() {
+                continue;
+            }
+            let err = configure(&root.0, false).expect_err("symlinked hook file must be rejected");
+            assert!(
+                err.to_string().contains("symlink"),
+                "{dir_name}/{file_name}: unexpected error {err}"
+            );
+            assert_eq!(fs::read_to_string(&outside_file)?, sentinel);
+            assert!(fs::symlink_metadata(&link)?.file_type().is_symlink());
+        }
+
+        for doc_name in ["AGENTS.md", "CLAUDE.md"] {
+            let root = Scratch::new()?;
+            let outside = Scratch::new()?;
+            let outside_file = outside.0.join(doc_name);
+            fs::write(&outside_file, "OUTSIDE_SECRET_CONTENT\n")?;
+            let link = root.0.join(doc_name);
+            sace_host::link_any(&outside_file, &link)?;
+            if !fs::symlink_metadata(&link)?.file_type().is_symlink() {
+                continue;
+            }
+            let err = configure(&root.0, true).expect_err("symlinked agent doc must be rejected");
+            assert!(
+                err.to_string().contains("symlink"),
+                "{doc_name}: unexpected error {err}"
+            );
+            assert_eq!(
+                fs::read_to_string(&outside_file)?,
+                "OUTSIDE_SECRET_CONTENT\n"
+            );
+            assert!(fs::symlink_metadata(&link)?.file_type().is_symlink());
+        }
+
+        // Dangling symlinks must also be rejected without creating targets outside the repo.
+        #[cfg(unix)]
+        {
+            let root = Scratch::new()?;
+            let outside = Scratch::new()?;
+            let missing_outside = outside.0.join("dangling.md");
+            let link = root.0.join("AGENTS.md");
+            sace_host::link_any(&missing_outside, &link)?;
+            let err = configure(&root.0, true).expect_err("dangling symlink must be rejected");
+            assert!(err.to_string().contains("symlink"), "{err}");
+            assert!(!missing_outside.exists());
+        }
         Ok(())
     }
 }

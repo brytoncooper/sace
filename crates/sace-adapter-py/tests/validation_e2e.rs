@@ -26,7 +26,7 @@ fn project_module(adapter: &dyn LanguageAdapter, snapshot: &Snapshot, path: &str
 
 #[test]
 fn native_and_sidecar_preserve_python_source() {
-    let root = tempfile::tempdir().unwrap();
+    let root = sace_host::ScratchDir::new("sace-py-test").unwrap();
     let source = "# coding: utf-8\nimport math\n\n# café\ndef area(radius: float) -> float:\n    return math.pi * radius**2\n\nclass Circle:\n    diameter = 0\n";
     fs::write(root.path().join("shapes.py"), source).unwrap();
     let repo_root = root.path().to_str().unwrap();
@@ -61,7 +61,7 @@ fn native_and_sidecar_preserve_python_source() {
 
 #[test]
 fn modern_python_preserves_crlf_and_eof() {
-    let root = tempfile::tempdir().unwrap();
+    let root = sace_host::ScratchDir::new("sace-py-test").unwrap();
     let source = "type Vector[T] = list[T]\r\n\r\ndef example[T](a: T) -> T:\r\n    message = t\"value: {a}\"\r\n    return a";
     fs::write(root.path().join("modern.py"), source).unwrap();
     let adapter = PyAdapter::new();
@@ -77,7 +77,7 @@ fn modern_python_preserves_crlf_and_eof() {
 
 #[test]
 fn hostile_edits_are_reported_on_the_staged_symbol() {
-    let root = tempfile::tempdir().unwrap();
+    let root = sace_host::ScratchDir::new("sace-py-test").unwrap();
     fs::write(
         root.path().join("sample.py"),
         "import math\n\ndef untouched() -> int:\n    return 0\n\ndef staged() -> int:\n    return 1\n",
@@ -112,7 +112,7 @@ fn checker_reports_live_type_errors() {
     if std::env::var_os("SACE_TEST_PY_CHECKER").is_none() {
         return;
     }
-    let root = tempfile::tempdir().unwrap();
+    let root = sace_host::ScratchDir::new("sace-py-test").unwrap();
     fs::write(
         root.path().join("type_checks.py"),
         "def untouched() -> int:\n    return 'bad'\n\ndef staged() -> int:\n    return 'bad'\n",
@@ -149,7 +149,7 @@ fn checker_reports_live_type_errors() {
 
 #[test]
 fn scoped_class_method_validation_uses_the_projected_class() {
-    let root = tempfile::tempdir().unwrap();
+    let root = sace_host::ScratchDir::new("sace-py-test").unwrap();
     fs::write(
         root.path().join("example.py"),
         "class Example:\n    def method(self) -> int:\n        return 1\n",

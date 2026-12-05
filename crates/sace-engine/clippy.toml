@@ -28,6 +28,11 @@ disallowed-methods = [
   { path = "std::time::SystemTime::now", reason = "wall-clock breaks deterministic replay; inject `sace_engine::Clock` (only xtask/benchmarks may opt out with a reasoned #[expect])" },
   { path = "std::time::Instant::now", reason = "monotonic clock reads break deterministic replay; only benchmark timing may opt out with a reasoned #[expect]" },
   { path = "std::process::Command::new", reason = "start external tools through `sace_host::command` / `sace_host::program_command` (#135, #237): plain child paths, PATHEXT, bounded tree-kill live there" },
+  { path = "std::fs::canonicalize", reason = "canonicalize through `sace_host::canonical_plain` (#135): drops Windows verbatim `\\\\?\\` prefixes that break cmd.exe and Node" },
+  { path = "std::path::Path::canonicalize", reason = "canonicalize through `sace_host::canonical_plain` (#135): drops Windows verbatim `\\\\?\\` prefixes that break cmd.exe and Node" },
+  { path = "std::os::unix::fs::symlink", reason = "create links through `sace_host::link_any` (#135): handles Windows symlink privilege fallback to NTFS junctions and copies", allow-invalid = true },
+  { path = "std::os::windows::fs::symlink_file", reason = "create links through `sace_host::link_any` (#135): handles Windows symlink privilege fallback to copies", allow-invalid = true },
+  { path = "std::os::windows::fs::symlink_dir", reason = "create links through `sace_host::link_any` (#135): handles Windows symlink privilege fallback to NTFS junctions", allow-invalid = true },
   # ── pure-crate additions (sace-model, sace-engine): zero OS I/O, no threads ──
   { path = "std::fs::read", reason = "pure crate: no filesystem I/O" },
   { path = "std::fs::read_to_string", reason = "pure crate: no filesystem I/O" },

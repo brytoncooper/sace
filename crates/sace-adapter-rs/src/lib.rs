@@ -151,7 +151,7 @@ impl RustAdapter {
 
     /// Record an import root (canonical, most recent last).
     fn note_root(&self, root: &Path) {
-        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let root = sace_host::canonical_plain(root).unwrap_or_else(|_| root.to_path_buf());
         let mut roots = lock(&self.roots);
         roots.retain(|r| r != &root);
         roots.push(root);
@@ -399,6 +399,26 @@ fn validation_seeds(snapshot: &Snapshot, to_check: &BTreeSet<SymbolId>) -> BTree
             })
             .map(|(cid, _)| cid.clone()),
     );
+    let manifest_dirs = resolve::collect_manifest_dirs(snapshot, None);
+    let seeded_pkgs: BTreeSet<String> = seeds
+        .iter()
+        .filter_map(|cid| snapshot.containers.get(cid))
+        .filter(|ctr| ctr.language == LANGUAGE)
+        .map(|ctr| resolve::rust_package_dir(&ctr.path_meta, &manifest_dirs))
+        .collect();
+    if !seeded_pkgs.is_empty() {
+        seeds.extend(
+            snapshot
+                .containers
+                .iter()
+                .filter(|(_, ctr)| {
+                    ctr.language == LANGUAGE
+                        && seeded_pkgs
+                            .contains(&resolve::rust_package_dir(&ctr.path_meta, &manifest_dirs))
+                })
+                .map(|(cid, _)| cid.clone()),
+        );
+    }
     seeds
 }
 

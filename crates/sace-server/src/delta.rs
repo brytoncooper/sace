@@ -1420,7 +1420,7 @@ mod tests {
         let base = TempDir::new("symbase");
         let vm = TempDir::new("symvm");
         put(&base.0, "src/b.rs", "// base b\n");
-        std::os::unix::fs::symlink(base.0.join("src"), vm.0.join("src")).unwrap();
+        sace_host::link_any(&base.0.join("src"), &vm.0.join("src")).unwrap();
         let bundle = DeltaBundle::new("b", "t", vec![file("src/b.rs", "// new b\n")], vec![]);
         assert!(matches!(
             apply_delta_to_dir(&bundle, &vm.0),

@@ -31,11 +31,13 @@ impl ServerCertVerifier for PinnedCertificate {
 
     fn verify_tls12_signature(
         &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &DigitallySignedStruct,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _signature: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, signature, &self.algorithms)
+        Err(Error::PeerIncompatible(
+            rustls::PeerIncompatible::Tls12NotOffered,
+        ))
     }
 
     fn verify_tls13_signature(
@@ -53,18 +55,12 @@ impl ServerCertVerifier for PinnedCertificate {
 }
 
 pub(crate) fn client_config(sha256: [u8; 32]) -> Result<Arc<rustls::ClientConfig>, Error> {
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::http_client::default_crypto_provider();
     let verifier = PinnedCertificate {
         sha256,
         algorithms: provider.signature_verification_algorithms,
     };
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_safe_default_protocol_versions()?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier))
-        .with_no_client_auth();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(Arc::new(config))
+    crate::http_client::tls_config_with_verifier(provider, Arc::new(verifier), true)
 }
 
 #[cfg(test)]
@@ -73,21 +69,28 @@ mod tests {
     use rustls::pki_types::{ServerName, UnixTime};
     use sha2::{Digest, Sha256};
 
+    fn ed25519_self_signed() -> Result<rcgen::Certificate, Box<dyn std::error::Error>> {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)?;
+        let params = rcgen::CertificateParams::new(vec!["localhost".into()])?;
+        Ok(params.self_signed(&key)?)
+    }
+
     #[test]
     fn checks_the_exact_leaf() -> Result<(), Box<dyn std::error::Error>> {
-        let first = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
-        let second = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+        let first = ed25519_self_signed()?;
+        let second = ed25519_self_signed()?;
         let pin = PinnedCertificate {
-            sha256: Sha256::digest(first.cert.der().as_ref()).into(),
-            algorithms: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            sha256: Sha256::digest(first.der().as_ref()).into(),
+            algorithms: crate::http_client::default_crypto_provider()
+                .signature_verification_algorithms,
         };
         let name = ServerName::try_from("localhost")?;
         assert!(
-            pin.verify_server_cert(first.cert.der(), &[], &name, &[], UnixTime::now())
+            pin.verify_server_cert(first.der(), &[], &name, &[], UnixTime::now())
                 .is_ok()
         );
         assert!(
-            pin.verify_server_cert(second.cert.der(), &[], &name, &[], UnixTime::now())
+            pin.verify_server_cert(second.der(), &[], &name, &[], UnixTime::now())
                 .is_err()
         );
         Ok(())

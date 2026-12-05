@@ -1,6 +1,6 @@
 use super::client::{self, LocalDaemonClient};
 use super::{Result, options::Options};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
@@ -51,7 +51,7 @@ async fn connect(home: &Path, options: &Options<'_>) -> Result<LocalDaemonClient
     if let Some(id) = uri
         .path()
         .strip_prefix("/v1/repos/")
-        .and_then(|path| path.strip_suffix("/mcp"))
+        .and_then(|path| path.strip_suffix("/sgp"))
     {
         crate::registry::validate_repo_id(id)?;
         if repo.is_some_and(|repo| repo != id) {
@@ -60,7 +60,7 @@ async fn connect(home: &Path, options: &Options<'_>) -> Result<LocalDaemonClient
         return remote(server);
     }
     if !matches!(uri.path(), "" | "/") || uri.query().is_some() {
-        return Err("--server must be a server origin or repository MCP URL".into());
+        return Err("--server must be a server origin or repository SGP URL".into());
     }
     let repo = match repo {
         Some(repo) => repo.to_string(),
@@ -68,51 +68,18 @@ async fn connect(home: &Path, options: &Options<'_>) -> Result<LocalDaemonClient
     };
     crate::registry::validate_repo_id(&repo)?;
     remote(&format!(
-        "{}/v1/repos/{repo}/mcp",
+        "{}/v1/repos/{repo}/sgp",
         server.trim_end_matches('/')
     ))
 }
 
-async fn rpc(client: &mut LocalDaemonClient, id: u64, request: &Value) -> Result<Value> {
-    let mut reply = client
-        .send(request)
-        .await?
-        .into_iter()
-        .find(|message| message["id"].as_u64() == Some(id))
-        .ok_or("server did not return an MCP response")?;
-    if let Some(error) = reply["error"]["message"].as_str() {
-        return Err(error.to_string().into());
-    }
-    Ok(reply["result"].take())
-}
-
-/// The `{ok, result, warnings}` body of an `sgp` `tools/call` result, and whether both the tool
-/// call and its pipeline passed.
-pub(super) fn decode_reply(response: &Value) -> Result<(Value, bool)> {
-    let text = response["content"]
-        .as_array()
-        .and_then(|items| items.iter().find(|item| item["type"] == "text"))
-        .and_then(|item| item["text"].as_str())
-        .ok_or("server did not return a JSON tool response")?;
-    let body: Value = serde_json::from_str(text)?;
-    let passed = body["ok"]
+/// Evaluate a direct `POST /v1/repos/{repo}/sgp` JSON reply and whether the pipeline passed.
+pub(super) fn decode_reply(body: &Value) -> Result<(Value, bool)> {
+    let ok = body["ok"]
         .as_bool()
-        .ok_or("tool response has no ok field")?
-        && body["result"]["ok"] != false
-        && response["isError"] != true;
-    Ok((body, passed))
-}
-
-/// The MCP `initialize` request (JSON-RPC `id`) of a client named `client`.
-pub(super) fn initialize_request(id: u64, client: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0", "id": id, "method": "initialize",
-        "params": {
-            "protocolVersion": crate::mcp_http::PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": {"name": client, "version": env!("CARGO_PKG_VERSION")},
-        },
-    })
+        .ok_or("server SGP response has no ok field")?;
+    let passed = ok && body["result"]["ok"] != false;
+    Ok((body.clone(), passed))
 }
 
 pub(super) async fn run(home: &Path, args: &[String]) -> Result<()> {
@@ -130,21 +97,18 @@ pub(super) async fn run(home: &Path, args: &[String]) -> Result<()> {
     if !payload.is_object() {
         return Err("SGP input must be a JSON object".into());
     }
-    let mut client = connect(home, &options).await?;
-    rpc(&mut client, 1, &initialize_request(1, "sace sgp")).await?;
-    client
-        .send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+    let client = connect(home, &options).await?;
+    let (_status, _headers, reply) = client
+        .post_sgp(&payload, None, None, Some("sace-sgp"))
         .await?;
-    let response = rpc(
-        &mut client,
-        2,
-        &json!({
-            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-            "params": {"name": "sgp", "arguments": payload},
-        }),
-    )
-    .await?;
-    let (body, passed) = decode_reply(&response)?;
+    if reply.get("error").is_some_and(Value::is_object) && reply.get("result").is_none() {
+        let message = reply
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("SGP request failed");
+        return Err(message.to_owned().into());
+    }
+    let (body, passed) = decode_reply(&reply)?;
     println!("{}", serde_json::to_string(&body)?);
     if passed {
         Ok(())
@@ -202,14 +166,7 @@ mod tests {
     fn sgp_reply_detects_tool_and_pipeline_failures() {
         for (tool_ok, pipeline_ok) in [(true, true), (true, false), (false, false)] {
             let body = json!({"ok": tool_ok, "result": {"ok": pipeline_ok}});
-            let reply = json!({
-                "isError": !tool_ok,
-                "content": [{"type": "text", "text": body.to_string()}],
-            });
-            assert_eq!(
-                decode_reply(&reply).unwrap(),
-                (body, tool_ok && pipeline_ok)
-            );
+            assert_eq!(decode_reply(&body).unwrap(), (body, tool_ok && pipeline_ok));
         }
     }
 }

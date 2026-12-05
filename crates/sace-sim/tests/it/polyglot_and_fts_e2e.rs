@@ -41,7 +41,7 @@ fn unique_tmp(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("sace_poly_{tag}_{}", crate::unique_suffix()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    fs::canonicalize(&dir).unwrap()
+    sace_host::canonical_plain(&dir).unwrap()
 }
 
 // ── Real polyglot fixture ───────────────────────────────────────────────────────────────────

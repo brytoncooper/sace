@@ -92,31 +92,9 @@ pub(crate) fn tsgo_command() -> std::process::Command {
 }
 
 /// Create the symlink `link` -> `target` (relative targets resolve against `link`'s directory).
-/// Windows: a symlink when this process may create one (Developer Mode or elevated), else a
-/// junction for a directory (`mklink /J`, no privilege needed) or a copy for a file.
+/// Delegates to [`sace_host::link_any`].
 pub(crate) fn symlink(target: impl AsRef<std::path::Path>, link: impl AsRef<std::path::Path>) {
-    let (target, link) = (target.as_ref(), link.as_ref());
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(target, link).unwrap();
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::{symlink_dir, symlink_file};
-        let resolved = link.parent().unwrap().join(target);
-        if resolved.is_dir() {
-            if symlink_dir(target, link).is_err() {
-                let status = sace_host::command("cmd")
-                    .args(["/D", "/C", "mklink", "/J"])
-                    .arg(link)
-                    .arg(&resolved)
-                    .stdout(std::process::Stdio::null())
-                    .status()
-                    .unwrap();
-                assert!(status.success(), "mklink /J {}", link.display());
-            }
-        } else if symlink_file(target, link).is_err() {
-            std::fs::copy(&resolved, link).unwrap();
-        }
-    }
+    sace_host::link_any(target.as_ref(), link.as_ref()).unwrap();
 }
 
 /// Benchmark-only timer: the ONE place the integration tests read a clock (latency numbers are
@@ -129,4 +107,6 @@ pub(crate) fn bench_timer() -> std::time::Instant {
     std::time::Instant::now()
 }
 
+mod divergent_disk_validation_e2e;
+mod git_export_safety_dst;
 mod rebase_tx_rank_shift_dst;

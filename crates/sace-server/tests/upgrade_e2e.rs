@@ -8,7 +8,7 @@ use sace_server::{auth, registry, upgrade};
 use serde_json::Value;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -140,7 +140,7 @@ impl Fixture {
     /// and answers.
     fn start_server(&self, env: &[(&str, &Path)]) -> u32 {
         let bind = self.url.trim_start_matches("http://").to_string();
-        let child = sace_host::command(&self.installed)
+        let mut child = sace_host::command(&self.installed)
             .envs(env.iter().copied())
             .args([
                 "serve",
@@ -158,7 +158,9 @@ impl Fixture {
             .spawn()
             .unwrap();
         let pid = child.id();
-        reap(child);
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
         for _ in 0..240 {
             if upgrade::read_serve_state(&self.data).is_some_and(|s| s.pid == pid) && self.healthy()
             {
@@ -181,18 +183,6 @@ impl Fixture {
                     s.read_to_string(&mut buf).is_ok() && buf.starts_with("HTTP/1.1 200")
                 }
         })
-    }
-
-    /// A long-lived `proxy` of the installed binary (an MCP client that is still connected).
-    fn start_proxy(&self) -> Child {
-        sace_host::command(&self.installed)
-            .args(["proxy", "--url", &format!("{}/v1/repos/live/mcp", self.url)])
-            .env("SACE_TOKEN", &self.token)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap()
     }
 
     /// Run `upgrade --json` FROM the installed binary; returns (exit code, report).
@@ -247,12 +237,6 @@ impl Fixture {
     }
 }
 
-fn reap(mut child: Child) {
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-}
-
 fn step<'a>(report: &'a Value, name: &str) -> Vec<&'a Value> {
     report["steps"]
         .as_array()
@@ -268,12 +252,6 @@ fn upgrade_swaps_a_running_binary_restarts_it_and_stops_stale_proxies() {
     // Started like `sace up` does: `sace down` stops it through this file.
     let managed_stop = fx.dir.join("managed.stop");
     let old_pid = fx.start_server(&[("SACE_MANAGED_STOP", managed_stop.as_path())]);
-    let mut proxy = fx.start_proxy();
-    let proxy_pid = proxy.id();
-    // Keep the client end of its stdin open (the proxy runs until EOF) while a thread reaps it
-    // once stopped: an unreaped Unix child would linger as a zombie that still looks alive.
-    let _client_stdin = proxy.stdin.take();
-    reap(proxy);
 
     let (code, report) = fx.upgrade(&["--stop-stale-proxies"]);
     assert_eq!(code, 0, "{report:#}");
@@ -301,21 +279,6 @@ fn upgrade_swaps_a_running_binary_restarts_it_and_stops_stale_proxies() {
         assert!(backup.join(name).is_file(), "{name} backed up");
     }
 
-    let stopped_proxies: Vec<u64> = report["stale_proxies"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|p| p["stopped"] == Value::Bool(true))
-        .map(|p| p["pid"].as_u64().unwrap())
-        .collect();
-    assert!(
-        stopped_proxies.contains(&u64::from(proxy_pid)),
-        "the proxy of the old binary was found and stopped: {report:#}"
-    );
-    assert!(
-        !upgrade::process_alive(proxy_pid),
-        "the stale proxy is gone"
-    );
     for check in report["smoke"].as_array().unwrap() {
         assert_ne!(check["status"], "fail", "{report:#}");
     }

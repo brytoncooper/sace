@@ -153,7 +153,7 @@ impl TraceSession {
             ),
         ];
         if let Some(root) = repo_root {
-            let real = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+            let real = sace_host::canonical_plain(root).unwrap_or_else(|_| root.to_path_buf());
             env.push((
                 "SACE_TRACE_ROOTS".to_string(),
                 real.to_string_lossy().into_owned(),

@@ -72,16 +72,21 @@ fn is_target_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | ':' | '/' | '#' | '-' | '\\')
 }
 
-/// Every directive target (`@sace-calls x` / `@sace-dynamic x`) declared in `text`. The keyword
-/// must be followed by spaces or tabs and a target starting with a letter, digit, `_` or `$`;
-/// trailing `.` / `:` / `,`-style punctuation is dropped. Anything else (e.g. a placeholder in
-/// angle brackets) is ignored, never an error.
-pub fn declared_targets(text: &str) -> BTreeSet<&str> {
+/// Extract `@sace-calls` / `@sace-dynamic` targets from text that is already comment/doc content
+/// (respecting left-boundary rules so backticked or quoted prose mentions are ignored).
+fn declared_targets_in_comment(text: &str) -> BTreeSet<&str> {
     let mut out = BTreeSet::new();
     for keyword in [CALLS_DIRECTIVE, DYNAMIC_DIRECTIVE] {
-        let mut rest = text;
-        while let Some(pos) = rest.find(keyword) {
-            rest = &rest[pos + keyword.len()..];
+        let mut from = 0;
+        while let Some(pos) = text[from..].find(keyword) {
+            let at = from + pos;
+            from = at + keyword.len();
+            if !crate::cross_lang::comment_scan::valid_directive_prefix(
+                text[..at].chars().next_back(),
+            ) {
+                continue;
+            }
+            let rest = &text[from..];
             let trimmed = rest.trim_start_matches([' ', '\t']);
             if trimmed.len() == rest.len()
                 || !trimmed.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '$')
@@ -101,10 +106,23 @@ pub fn declared_targets(text: &str) -> BTreeSet<&str> {
     out
 }
 
-/// Directive targets declared in `sv`'s body or doc.
+/// Every directive target (`@sace-calls x` / `@sace-dynamic x`) declared inside comment tokens of
+/// `text` (never inside string literals, raw strings, or template literals). The keyword must be
+/// followed by spaces or tabs and a target starting with a letter, digit, `_` or `$`; trailing
+/// `.` / `:` / `,`-style punctuation is dropped. Anything else (e.g. a placeholder in angle
+/// brackets) is ignored, never an error.
+pub fn declared_targets(text: &str) -> BTreeSet<&str> {
+    let mut out = BTreeSet::new();
+    for span in crate::cross_lang::comment_scan::extract_comment_spans(text) {
+        out.extend(declared_targets_in_comment(span.text));
+    }
+    out
+}
+
+/// Directive targets declared in `sv`'s body comments or doc comment text.
 pub fn symbol_declared_targets(sv: &SymbolVersion) -> BTreeSet<&str> {
     let mut out = declared_targets(&sv.body);
-    out.extend(declared_targets(&sv.doc));
+    out.extend(declared_targets_in_comment(&sv.doc));
     out
 }
 

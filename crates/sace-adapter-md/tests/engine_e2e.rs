@@ -738,7 +738,7 @@ fn plain_router_routes_md_and_mdc_to_markdown() {
 #[test]
 fn sace_repository_docs_round_trip_byte_for_byte() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let root = root.canonicalize().unwrap();
+    let root = sace_host::canonical_plain(&root).unwrap();
     let md = MarkdownAdapter::new().with_repo_root(&root);
     let files = sace_adapter_md::discover(&root).unwrap();
     for must in ["README.md", "docs/ARCHITECTURE.md"] {

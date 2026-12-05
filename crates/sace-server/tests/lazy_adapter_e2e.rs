@@ -109,7 +109,6 @@ impl Fixture {
             ServerConfig {
                 data_dir: dir.clone(),
                 // Raw canonical tools: opt out of the enforced default `sgp` profile.
-                tool_profile: sace_mcp::ToolProfile::Core,
                 ..ServerConfig::default()
             },
             auth,
@@ -133,14 +132,11 @@ impl Fixture {
             .collect()
     }
 
-    async fn post_mcp(&self, session: Option<&str>, body: Value) -> Response<Body> {
-        let mut request = Request::post("/v1/repos/polyglot/mcp")
+    async fn post_sgp(&self, session: &str, body: Value) -> Response<Body> {
+        let request = Request::post("/v1/repos/polyglot/sgp")
+            .header("content-type", "application/json")
             .header("authorization", format!("Bearer {}", self.token))
-            .header("accept", "application/json")
-            .header("content-type", "application/json");
-        if let Some(session) = session {
-            request = request.header("mcp-session-id", session);
-        }
+            .header("x-sace-session", session);
         self.router
             .clone()
             .oneshot(request.body(Body::from(body.to_string())).unwrap())
@@ -148,45 +144,31 @@ impl Fixture {
             .unwrap()
     }
 
-    async fn open_session(&self) -> String {
-        let response = self
-            .post_mcp(
-                None,
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {"protocolVersion": "2025-03-26", "capabilities": {}}
-                }),
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        response.headers()["mcp-session-id"]
-            .to_str()
-            .unwrap()
-            .to_owned()
+    fn open_session() -> String {
+        static NEXT_SESS: AtomicU64 = AtomicU64::new(0);
+        format!("lazy-sess-{}", NEXT_SESS.fetch_add(1, Ordering::Relaxed))
     }
 
     async fn project(&self, session: &str, path: &str) {
         let response = self
-            .post_mcp(
-                Some(session),
+            .post_sgp(
+                session,
                 json!({
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "read_container",
-                        "arguments": {"path": path, "bodies": true}
-                    }
+                    "steps": [{
+                        "op": "read",
+                        "targets": [path],
+                        "scope": "file",
+                        "bodies": true,
+                    }],
                 }),
             )
             .await;
-        let rpc = read_json(response).await;
-        let result: Value =
-            serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let result = read_json(response).await;
         assert_eq!(result["ok"], true, "{result}");
-        assert_eq!(result["result"]["files"][path], "", "{result}");
+        assert_eq!(
+            result["result"]["steps"][0]["result"]["containers"][0]["files"][path], "",
+            "{result}"
+        );
     }
 
     async fn adapter_status(&self, language: &str) -> Value {
@@ -235,7 +217,7 @@ async fn unused_languages_stay_asleep_until_first_touch() {
     assert_eq!(unopened["health"], "idle");
     assert_eq!(unopened["residency"], "sleeping");
 
-    let session = fixture.open_session().await;
+    let session = Fixture::open_session();
     for (language, _) in LANGUAGES {
         assert!(fixture.pids(language).is_empty(), "{language} started");
     }
@@ -273,7 +255,7 @@ async fn concurrent_requests_start_one_cold_sidecar() {
     let start = Arc::new(Barrier::new(REQUESTS + 1));
     let mut tasks = Vec::with_capacity(REQUESTS);
     for _ in 0..REQUESTS {
-        let session = fixture.open_session().await;
+        let session = Fixture::open_session();
         let fixture = Arc::clone(&fixture);
         let start = Arc::clone(&start);
         tasks.push(tokio::spawn(async move {
@@ -294,7 +276,7 @@ async fn concurrent_requests_start_one_cold_sidecar() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_maintenance_reaps_child_and_next_request_respawns() {
     let fixture = Fixture::new(1);
-    let session = fixture.open_session().await;
+    let session = Fixture::open_session();
     fixture.project(&session, "index.ts").await;
     let pids = fixture.pids("typescript");
     assert_eq!(pids.len(), 1);

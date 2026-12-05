@@ -3,8 +3,6 @@
 //! Exposes the language-agnostic symbol DAG over standard MCP (`initialize`, `tools/list`,
 //! `tools/call`) with automatic piggybacked stale-contract warnings on EVERY call.
 
-pub use tool_profiles::ToolProfile;
-
 pub mod adapter_catalog;
 pub mod branches;
 pub mod cargo_manifest;
@@ -23,9 +21,11 @@ mod runner_port;
 mod rust_cross_crate;
 mod seam_signals;
 pub mod stage_batch;
+
+// Deferred to #310 split / #135 consolidation: crates/sace-mcp/src/test_runner.rs is owned by #310.
 pub mod test_runner;
+
 pub mod token_budget;
-pub mod tool_profiles;
 pub mod tool_registry;
 pub mod tx_diff;
 pub mod tx_preview;
@@ -68,11 +68,6 @@ pub struct ToolResponse {
 pub(crate) const REF_PARAM_DESC: &str =
     "Ref, SACE commit id or recorded Git SHA (>= 7 chars); default main";
 
-/// Shared `commits` parameter description of `merge_branches` / `preview_merge`.
-/// JSON-RPC error code of a `tools/call` refused because the `sgp` profile is enforced (the same
-/// `-32003` "forbidden" code `sace-server` returns for it).
-pub const SGP_ONLY_ERROR_CODE: i64 = -32003;
-
 const COMMITS_PARAM_DESC: &str =
     "Each a SACE commit id, ref (e.g. origin-main) or recorded Git SHA";
 
@@ -85,7 +80,7 @@ const RESOLUTIONS_PARAM_DESC: &str = "symbol_id -> body string or {\"delete\":tr
 #[derive(Debug)]
 pub struct McpServer {
     commit_engine: CommitEngine,
-    sessions: BTreeMap<String, apply_edits::SessionCursor>,
+    sessions: BTreeMap<String, sgp_session::SessionCursor>,
     max_warnings: usize,
     max_sessions: usize,
     /// Source repository on disk: scaffolding (manifests, configs, `node_modules`, ...) for
@@ -114,13 +109,6 @@ pub struct McpServer {
     /// The repo's per-machine `local.toml` (#142; `{data_dir}/{repo_id}.local.toml` under
     /// `sace-server`), read on each `run_tests(suite)` so edits apply without a restart.
     local_config_path: Option<PathBuf>,
-    /// Which tools `tools/list` advertises (`--tool-profile` / `SACE_TOOL_PROFILE`, #72);
-    /// `tools/call` accepts every tool unless [`Self::enforce_tool_profile`] is set.
-    tool_profile: ToolProfile,
-    /// External boundary (the `sace-mcp` stdio binary): under [`ToolProfile::Sgp`], JSON-RPC
-    /// `tools/call` refuses every tool but `sgp`. Off for embedded hosts such as `sace-server`,
-    /// which call [`Self::handle_jsonrpc`] internally for SGP steps and REST dry runs.
-    enforce_tool_profile: bool,
     /// Standalone dispatch owns every nested call. Policy-enforcing hosts supply their own dispatcher.
     standalone_sgp: bool,
     /// Server-wide response budget of the unbounded read tools (`SACE_MCP_MAX_RESPONSE_BYTES`,
@@ -253,20 +241,9 @@ impl McpServer {
             scratch_gc: None,
             pending_export_receipts: Vec::new(),
             response_budget: token_budget::budget_from_env(),
-            tool_profile: ToolProfile::default(),
-            enforce_tool_profile: false,
             standalone_sgp: false,
             local_config_path: None,
         }
-    }
-
-    /// Make JSON-RPC `tools/call` refuse every tool but `sgp` under [`ToolProfile::Sgp`]: set by
-    /// external boundaries only (the `sace-mcp` binary), never by hosts that dispatch canonical
-    /// tools through [`Self::handle_jsonrpc`] themselves.
-    #[must_use]
-    pub fn with_enforce_tool_profile(mut self, enforce: bool) -> Self {
-        self.enforce_tool_profile = enforce;
-        self
     }
 
     /// Opt this server in to sweeping `config`'s temp dir on every `gc_sweep` call (the
@@ -585,12 +562,12 @@ impl McpServer {
             .commit_engine
             .tx_overlay_snapshot(store, tx_id)
             .map_err(|e| e.to_string())?;
-        let reference_paths: BTreeSet<String> = store
-            .list_containers_in_snapshot(&tx.base_snapshot_id, "")
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .map(|c| c.path_meta)
-            .collect();
+        let mut reference_paths = store
+            .container_paths_in_snapshot(&tx.base_snapshot_id)
+            .map_err(|e| e.to_string())?;
+        if let Ok(base_commit) = store.get_commit(&tx.base_commit) {
+            reference_paths.extend(test_runner::committed_reference_paths(store, &base_commit));
+        }
         let mut plan = Materialization::full(snapshot, &reference_paths);
         if delta {
             plan.note = Some(test_runner::DELTA_FALLBACK_NOTE.to_string());
@@ -821,7 +798,49 @@ impl McpServer {
         }))
     }
 
-    fn session_cursor(&mut self, session_id: &str) -> &mut apply_edits::SessionCursor {
+    pub(crate) fn begin_from_commit(
+        &mut self,
+        store: &mut dyn ObjectStore,
+        author: &str,
+        target_ref: &str,
+        base_commit: &str,
+    ) -> Result<u64, String> {
+        let head = store.get_ref(target_ref).map_err(|e| e.to_string())?;
+        let base = store.get_commit(base_commit).map_err(|e| e.to_string())?;
+        if head != base.commit_id
+            && !store
+                .ancestors(&head)
+                .map_err(|e| e.to_string())?
+                .contains(&base.commit_id)
+        {
+            return Err(format!(
+                "base_commit {base_commit} is not an ancestor of {target_ref}"
+            ));
+        }
+        let mut tx_id = self.commit_engine.next_tx_id();
+        while self.commit_engine.active_tx(tx_id).is_some() {
+            tx_id = tx_id.checked_add(1).ok_or("transaction ids exhausted")?;
+        }
+        self.hydrate_tx(
+            store,
+            TxHandle {
+                tx_id,
+                agent_id: author.into(),
+                target_ref: target_ref.into(),
+                base_commit: base.commit_id,
+                base_snapshot_id: base.snapshot_id,
+                writes: BTreeMap::new(),
+                order_touched: BTreeSet::new(),
+                contract_overrides: BTreeMap::new(),
+                container_writes: BTreeMap::new(),
+                deleted_containers: BTreeSet::new(),
+                container_bases: BTreeMap::new(),
+                unresolved_ratchet: self.commit_engine.unresolved_ratchet(),
+            },
+        )
+    }
+
+    fn session_cursor(&mut self, session_id: &str) -> &mut sgp_session::SessionCursor {
         if !self.sessions.contains_key(session_id)
             && self.sessions.len() >= self.max_sessions
             && let Some(oldest) = self.sessions.keys().next().cloned()
@@ -831,7 +850,7 @@ impl McpServer {
         let max_w = self.max_warnings;
         self.sessions
             .entry(session_id.to_string())
-            .or_insert_with(|| apply_edits::SessionCursor::new(max_w))
+            .or_insert_with(|| sgp_session::SessionCursor::new(max_w))
     }
 
     /// Snapshot of `ref_or_commit`: a ref name (`main`) OR a pinned SACE commit id, so every
@@ -1448,33 +1467,17 @@ impl McpServer {
                 json!({
                 "protocolVersion": "2024-11-05",
                 "capabilities": { "tools": {} },
-                "serverInfo": { "name": "sace-mcp", "version": "0.1.0" },
-                "instructions": instructions_for_profile(self.tool_profile)
+                "serverInfo": { "name": "sace-mcp", "version": "0.1.0" }
                 })
             }
             "ping" => json!({}),
-            "tools/list" => self.tools_list(),
+            "tools/list" => json!({ "tools": Self::tool_schemas() }),
             "tools/call" => {
                 let tool = params
                     .get("name")
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
-                if self.enforce_tool_profile
-                    && self.tool_profile == ToolProfile::Sgp
-                    && tool != "sgp"
-                {
-                    return Some(json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": {
-                            "code": SGP_ONLY_ERROR_CODE,
-                            "message": format!(
-                                "tool `{tool}` is disabled under the `sgp` profile; use `sgp`"
-                            ),
-                        }
-                    }));
-                }
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
                 let resp = self.handle(
                     store,
@@ -1529,7 +1532,7 @@ impl McpServer {
             { "name": "abort", "description": "Discard a tx and release its GC pin", "inputSchema": { "type": "object", "required": ["tx_id"], "properties": { "tx_id": { "type": "integer" } } } },
             { "name": "merge_branches", "description": "N-way causal merge of commits onto target_ref (default main; HEAD always a parent). Any unresolvable entry errors, target_ref unchanged", "inputSchema": { "type": "object", "required": ["commits"], "properties": { "commits": { "type": "array", "items": { "type": "string" }, "description": COMMITS_PARAM_DESC }, "target_ref": { "type": "string", "description": "Ref to advance (default main)" }, "resolutions": { "type": "object", "additionalProperties": { "type": ["string", "object"] }, "description": RESOLUTIONS_PARAM_DESC } } } },
             { "name": "preview_merge", "description": "Dry-run merge of exactly these commits; no ref changes (returns resolved commit ids)", "inputSchema": { "type": "object", "required": ["commits"], "properties": { "commits": { "type": "array", "items": { "type": "string" }, "description": COMMITS_PARAM_DESC }, "resolutions": { "type": "object", "additionalProperties": { "type": ["string", "object"] }, "description": RESOLUTIONS_PARAM_DESC } } } },
-            { "name": "export_git", "description": "Project a ref / commit to out_dir. surgical=true writes only files whose containers changed vs base_ref, splicing edits into base files", "inputSchema": { "type": "object", "required": ["out_dir"], "properties": { "out_dir": { "type": "string" }, "ref": { "type": "string" }, "surgical": { "type": "boolean" }, "base_ref": { "type": "string", "description": "Ref / commit matching the files in base_dir" }, "base_dir": { "type": "string", "description": "Default out_dir" } } } },
+            { "name": "export_git", "description": "Project a ref / commit to out_dir. surgical=true fails closed if Git HEAD != base_ref or an existing file drifts on splice miss (zero files written); pass git_branch to export onto a new Git branch anchored to base_ref without mutating the working tree", "inputSchema": { "type": "object", "required": ["out_dir"], "properties": { "out_dir": { "type": "string" }, "ref": { "type": "string" }, "surgical": { "type": "boolean" }, "base_ref": { "type": "string", "description": "Ref / commit matching the files in base_dir" }, "base_dir": { "type": "string", "description": "Default out_dir" }, "git_branch": { "type": "string", "description": "Export onto this new Git branch anchored to base_ref (temp worktree, leaves base_dir untouched)" }, "base_git_sha": { "type": "string", "description": "Explicit Git base commit for git_branch (defaults to base_ref recorded Git SHA)" }, "message": { "type": "string", "description": "Commit message for git_branch export" } } } },
             { "name": "slice_pr", "description": "Split base_commit..target_commit into ordered, dependency-closed, validated stacked PR slices; optionally stored as refs or materialized as Git branches / dirs", "inputSchema": { "type": "object", "required": ["base_commit", "target_commit"], "properties": { "base_commit": { "type": "string" }, "target_commit": { "type": "string" }, "groups": { "type": "array", "items": { "type": "array", "items": { "type": "string" } }, "description": "Ordered groups of symbol ids / names, container ids or paths (default: auto clustering)" }, "store_refs": { "type": "string", "description": "Store slices as <prefix>/<n>" }, "materialize": { "type": "object", "properties": { "mode": { "type": "string", "enum": ["git", "dir"] }, "repo": { "type": "string" }, "base_rev": { "type": "string" }, "branch_prefix": { "type": "string" }, "message": { "type": "string" }, "base_dir": { "type": "string" }, "out_root": { "type": "string" } } } } } },
             { "name": "sync_from_git", "description": "Import only git-changed files (from..to, or from..working tree) as a commit on target_ref. Refused if target_ref has SACE commits past `from` (sync a tracking ref and merge, or pull_from_git)", "inputSchema": { "type": "object", "required": ["repo"], "properties": { "repo": { "type": "string" }, "from": { "type": "string", "description": "Git baseline (default: target_ref's recorded cursor)" }, "to": { "type": "string", "description": "Git revision (omit = working tree)" }, "target_ref": { "type": "string" }, "parent_ref": { "type": "string", "description": "Fork target_ref from this if missing" }, "allow_clobber": { "type": "boolean", "description": "Overwrite local same-file edits (default false)" } } } },
             { "name": "gc_sweep", "description": "Offline mark-and-sweep GC of unreachable snapshots and blobs", "inputSchema": { "type": "object", "properties": {} } },
@@ -1579,7 +1582,6 @@ impl McpServer {
                     }
                 }
             }));
-            all.push(Self::apply_edits_schema());
             all.push(Self::pull_from_git_tool_schema());
             all.push(json!({
                 "name": "export_pr",
@@ -1613,6 +1615,7 @@ impl McpServer {
         }
         // Graph completeness audit + `run_tests(record_runtime_edges)` (`graph_audit.rs`, #39).
         Self::extend_graph_audit_schemas(&mut tools);
+        bloat_audit::extend_bloat_audit_schemas(&mut tools);
         // `max_bytes` on the budgeted read tools (`response_budget.rs`, #72).
         Self::extend_response_budget_schemas(&mut tools);
         tools
@@ -1629,9 +1632,6 @@ impl McpServer {
         }
         if req.tool == "stage_batch" {
             return self.stage_batch(store, adapter, req);
-        }
-        if req.tool == "apply_edits" {
-            return self.apply_edits(store, adapter, req);
         }
         if sgp::is_deferred_stage_tool(&req.tool) {
             match req.params.get("validate") {
@@ -2112,7 +2112,20 @@ impl McpServer {
                         .commit_engine
                         .commit_with_meta(store, adapter, tx_id, &meta)
                     {
-                        Ok(c) => to_json(c),
+                        Ok(c) => {
+                            let advisory = bloat_audit::commit_bloat_advisory(
+                                store,
+                                adapter,
+                                self.repo_root.as_deref(),
+                                &c,
+                            );
+                            to_json(c).map(|mut out| {
+                                if let (Some(bloat), Value::Object(obj)) = (advisory, &mut out) {
+                                    obj.insert("bloat_signals".into(), bloat);
+                                }
+                                out
+                            })
+                        }
                         Err(e) => {
                             // A rejected commit keeps the tx open with everything staged: the agent
                             // fixes the failing symbol (or `rebase_tx`es) and retries `commit`.
@@ -2124,7 +2137,7 @@ impl McpServer {
                             );
                             if let CommitError::WriteConflict(symbols) = &e
                                 && let Some(tx) = self.commit_engine.active_tx(tx_id)
-                                && let Ok(fresh) = apply_edits::ApplyConflict::write(
+                                && let Ok(fresh) = sgp_session::WriteConflictDetail::write(
                                     store,
                                     &tx.target_ref,
                                     symbols.clone(),
@@ -2327,13 +2340,75 @@ impl McpServer {
                                     "full_diff",
                                 ),
                             };
-                            let report = sace_git::export_surgical_scoped(
+                            let mut expected_shas = store
+                                .git_shas_for_commit(&bc.commit_id)
+                                .map_err(|e| e.to_string())?;
+                            if let Some((sha, cid)) = store
+                                .get_git_ref_cursor(base_ref)
+                                .map_err(|e| e.to_string())?
+                                && cid == bc.commit_id
+                                && !expected_shas.iter().any(|s| s.eq_ignore_ascii_case(&sha))
+                            {
+                                expected_shas.push(sha);
+                            }
+                            if let Some(git_branch) =
+                                req.params.get("git_branch").and_then(Value::as_str)
+                            {
+                                let base_git_sha = req
+                                    .params
+                                    .get("base_git_sha")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| expected_shas.first().map(String::as_str))
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "git_branch export requires base_ref `{base_ref}` to \
+                                             map to a recorded Git commit or explicit base_git_sha"
+                                        )
+                                    })?;
+                                let message = req
+                                    .params
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("SACE anchored branch export");
+                                let anchored = sace_git::export_branch_anchored(
+                                    adapter,
+                                    &base,
+                                    &target,
+                                    Path::new(base_dir),
+                                    base_git_sha,
+                                    git_branch,
+                                    message,
+                                    changed.as_ref(),
+                                )
+                                .map_err(|e| e.to_string())?;
+                                let receipts = record_export_receipts(
+                                    store,
+                                    &mut self.pending_export_receipts,
+                                    sace_git::export_receipts(
+                                        &target,
+                                        &anchored.report.files_written,
+                                    ),
+                                );
+                                let mut out = to_json(anchored)?;
+                                if let Value::Object(o) = &mut out {
+                                    o.insert("export_receipts".into(), receipts);
+                                    o.insert("strategy".into(), json!(strategy));
+                                    o.insert(
+                                        "candidate_containers".into(),
+                                        json!(changed.as_ref().map(BTreeSet::len)),
+                                    );
+                                }
+                                return Ok(out);
+                            }
+                            let report = sace_git::export_surgical_verified(
                                 adapter,
                                 &base,
                                 &target,
                                 Path::new(base_dir),
                                 Path::new(out_dir),
                                 changed.as_ref(),
+                                &expected_shas,
+                                base_ref,
                             )
                             .map_err(|e| e.to_string())?;
                             let receipts = record_export_receipts(
@@ -2481,14 +2556,47 @@ impl McpServer {
                                 })
                             })
                             .collect();
-                        Ok(json!({
+                        let consolidation = seam_signals::export_consolidation(
+                            store,
+                            adapter,
+                            &bc.commit_id,
+                            &tc.commit_id,
+                        );
+                        let bloat_req = req.params.get("bloat_signals").and_then(Value::as_bool);
+                        let bloat_signals =
+                            store
+                                .get_snapshot(&tc.snapshot_id)
+                                .ok()
+                                .and_then(|target_snap| {
+                                    bloat_audit::diff_bloat_advisory(
+                                        store,
+                                        adapter,
+                                        self.repo_root.as_deref(),
+                                        &base,
+                                        &target_snap,
+                                        "",
+                                        bloat_req,
+                                    )
+                                    .ok()
+                                    .flatten()
+                                });
+                        let mut reply = json!({
                             "base_snapshot_id": plan.base_snapshot_id,
                             "target_snapshot_id": plan.target_snapshot_id,
                             "all_valid": plan.all_valid(),
                             "slices": slices,
                             "materialized": materialized,
                             "export_receipts": export_summary,
-                        }))
+                        });
+                        if let Value::Object(obj) = &mut reply {
+                            if let Some(consolidation) = consolidation {
+                                obj.insert("consolidation".into(), consolidation);
+                            }
+                            if let Some(bloat) = bloat_signals {
+                                obj.insert("bloat_signals".into(), bloat);
+                            }
+                        }
+                        Ok(reply)
                     })
             }
 
@@ -2929,7 +3037,10 @@ impl McpServer {
             "find_impacted_tests" => {
                 self.find_impacted_tests_tool(store, adapter, &req.params, ref_name)
             }
-            "diff_refs" => Self::diff_refs(store, adapter, &req.params),
+            "diff_refs" => Self::diff_refs(store, adapter, self.repo_root.as_deref(), &req.params),
+            "audit_bloat" => {
+                bloat_audit::audit_bloat_tool(self, store, adapter, &req.params, ref_name)
+            }
             "diff_tx" => self.diff_tx(store, adapter, &req.params),
             "preview_tx" => self.preview_tx(store, adapter, &req.params),
 
@@ -3139,19 +3250,6 @@ mod impact_tools;
 pub use dep_index::SharedDepCache;
 
 mod tx_reads;
-
-/// Graph-first guidance for the standalone MCP tool profiles.
-pub const SACE_MCP_AGENT_INSTRUCTIONS: &str = "\
-Use SACE MCP tools search_symbols or grep_graph. Batch read_symbols and inspect read_neighborhood. Use \
-apply_edits (impacted_only=true) or begin_tx, stage_batch, run_tests with tx_id, then commit. \
-Assign agents by role or goal on one shared SACE branch; do NOT partition work by file or \
-folder or pre-audit. Start immediately, shared interfaces first. Commit small compiling slices; \
-reuse existing symbols on HEAD, avoiding runtime shims. Trust symbol-level MVCC, caller \
-validation and rebase_tx. Keep all code reads, edits, and tests in SACE. After a parallel wave \
-and before export_pr run diff_refs(from, to, seam_signals: true); if needs_consolidation is \
-false skip cleanup. Else run one focused Consolidator pass on ONLY the flagged symbols and \
-their callers with apply_edits(..., impacted_only: true). Export to Git when opening a PR. Do \
-NOT create Git worktrees.";
 
 /// The optional `resolutions` merge parameter (issues #57, #280): a JSON object mapping each
 /// conflicting `symbol_id` to its resolved body string (or `{"body": "..."}`), or to
@@ -3370,149 +3468,11 @@ fn grep_graph_at(
     Ok(json!({ "groups": groups, "symbols": symbols }))
 }
 
-pub(crate) fn sgp_tool_schema() -> Value {
-    json!({"name":"sgp","description":"Symbol-first pipeline on one shared SACE branch. Ref defaults to the session’s active ref, then main. Start with read(target) or search(query) then read(targets). Use symbol IDs, persistent @sN handles or path::Type::method. Use list(prefix,limit) for paths, grep(pattern,prefix) for text and read(scope:container) for outlines. $step.field binds earlier results. Use edit(target,body or old+new), edit(path,old,new), write_file(path,content), test(cmd or commands or suite), commit(message), pr and merge(commits). Also move(moves,dry_run), preview, impacted(targets), export_git(out_dir). For queued hosted tests, reuse tx.tx_id and poll test_status(job_id,wait_ms) before commit. If stale, rebase and retest. Create branches with branch(action:create,name,from_ref). For conflicts set tx.keep_tx_on_error and inspect diff.","inputSchema":{"type":"object","additionalProperties":false,"required":["steps"],"properties":{"tx":{"type":"object","additionalProperties":false,"properties":{"ref":{"type":"string"},"tx_id":{"type":"integer","minimum":0},"intent":{"type":"string"},"auto_rebase":{"type":"boolean","default":true},"auto_abort_on_error":{"type":"boolean","default":true},"keep_tx_on_error":{"type":"boolean","default":false},"validate":{"type":"boolean","default":false}}},"validate":{"type":"boolean","default":false},"steps":{"type":"array","minItems":1,"items":{"type":"object","required":["op"],"properties":{"id":{"type":"string"},"op":{"enum":sgp::Op::NAMES}}}}}}})
-}
-
-pub mod apply_edits;
-pub mod sgp;
-
-#[cfg(test)]
-mod agent_instructions_tests {
-    //! Issue #183: `initialize` keeps the graph-first workflow and replaces the Git-era
-    //! file-partitioning / pre-locking reflex with role-based optimistic coordination.
-    use super::{McpServer, SACE_MCP_AGENT_INSTRUCTIONS};
-    use sace_engine::{MemoryStore, RouterAdapter};
-    use sace_model::Snapshot;
-    use serde_json::json;
-    use std::collections::BTreeMap;
-
-    /// Core graph-first workflow guidance that must survive every rewrite.
-    const WORKFLOW_PHRASES: [&str; 13] = [
-        "search_symbols or grep_graph",
-        "read_symbols",
-        "read_neighborhood",
-        "apply_edits",
-        "impacted_only=true",
-        "begin_tx, stage_batch, run_tests with tx_id",
-        "then commit",
-        "rebase_tx",
-        "symbol-level MVCC",
-        "small compiling slices",
-        "Keep all code reads, edits, and tests in SACE",
-        "Export to Git when opening a PR",
-        "Do NOT create Git worktrees",
-    ];
-
-    /// Role-based optimistic coordination guidance (#183).
-    const COORDINATION_PHRASES: [&str; 8] = [
-        "by role or goal on one shared SACE branch",
-        "do NOT partition work by file or folder",
-        "pre-audit",
-        "Start immediately",
-        "shared interfaces first",
-        "reuse existing symbols on HEAD",
-        "runtime shims",
-        "caller validation",
-    ];
-
-    /// Post-wave Consolidator gate: `diff_refs(seam_signals: true)` -> `needs_consolidation`.
-    const CONSOLIDATION_PHRASES: [&str; 6] = [
-        "After a parallel wave and before export_pr",
-        "diff_refs(from, to, seam_signals: true)",
-        "if needs_consolidation is false skip cleanup",
-        "one focused Consolidator pass",
-        "ONLY the flagged symbols and their callers",
-        "apply_edits(..., impacted_only: true)",
-    ];
-
-    #[test]
-    fn instructions_gate_the_post_wave_consolidator_on_needs_consolidation() {
-        for phrase in CONSOLIDATION_PHRASES {
-            assert!(
-                SACE_MCP_AGENT_INSTRUCTIONS.contains(phrase),
-                "{phrase}: {SACE_MCP_AGENT_INSTRUCTIONS}"
-            );
-        }
-        // The gate runs before the Git export it guards.
-        let gate = SACE_MCP_AGENT_INSTRUCTIONS.find(CONSOLIDATION_PHRASES[0]);
-        let export = SACE_MCP_AGENT_INSTRUCTIONS.find("Export to Git when opening a PR");
-        assert!(gate.zip(export).is_some_and(|(gate, export)| gate < export));
-    }
-
-    #[test]
-    fn instructions_keep_workflow_and_add_role_based_optimistic_coordination() {
-        for phrase in WORKFLOW_PHRASES.into_iter().chain(COORDINATION_PHRASES) {
-            assert!(
-                SACE_MCP_AGENT_INSTRUCTIONS.contains(phrase),
-                "{phrase}: {SACE_MCP_AGENT_INSTRUCTIONS}"
-            );
-        }
-    }
-
-    #[test]
-    fn stdio_sgp_initialize_advertises_the_pipeline() {
-        let empty = Snapshot::from_maps(BTreeMap::new(), BTreeMap::new());
-        let (mut store, _root) = MemoryStore::init_with_root(empty, "main");
-        let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
-        let reply = McpServer::new(2, 10)
-            .with_tool_profile(super::ToolProfile::Sgp)
-            .handle_jsonrpc(&mut store, &RouterAdapter::new(), "s", &msg)
-            .expect("initialize replies");
-        let instructions = reply["result"]["instructions"].as_str().unwrap_or_default();
-        for phrase in [
-            "`sgp`",
-            "small compiling slices",
-            "seam_signals: true",
-            "Git worktrees",
-        ] {
-            assert!(instructions.contains(phrase), "{phrase}: {reply}");
-        }
-        for tool in ["begin_tx", "stage_batch", "apply_edits", "search_symbols"] {
-            assert!(!instructions.contains(tool), "{tool}: {reply}");
-        }
-    }
-
-    #[test]
-    fn stdio_initialize_returns_the_coordination_guidance() {
-        let empty = Snapshot::from_maps(BTreeMap::new(), BTreeMap::new());
-        let (mut store, _root) = MemoryStore::init_with_root(empty, "main");
-        let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
-        // The canonical-tool guidance belongs to the explicit `core` profile (`sgp` is default).
-        let reply = McpServer::new(2, 10)
-            .with_tool_profile(crate::ToolProfile::Core)
-            .handle_jsonrpc(&mut store, &RouterAdapter::new(), "s", &msg)
-            .expect("initialize replies");
-        let instructions = reply["result"]["instructions"].as_str().unwrap_or_default();
-        assert_eq!(instructions, SACE_MCP_AGENT_INSTRUCTIONS, "{reply}");
-        for phrase in COORDINATION_PHRASES {
-            assert!(instructions.contains(phrase), "{phrase}: {reply}");
-        }
-    }
-}
-
 mod codegen;
+pub mod sgp;
 
 /// Affected-tests metadata for Git PR exports.
 mod affected_tests;
-
-/// Workflow guidance for the single-tool SGP profile.
-pub const SACE_MCP_SGP_INSTRUCTIONS: &str = "\
-Use `sgp` pipelines for all reads, edits and tests. Start with head or branch; search or grep, \
-then batch read and neighborhood. Set tx.ref and auto_rebase:true. Assign agents by role or \
-goal on one shared SACE branch (#183); let symbol-level MVCC and caller validation resolve \
-overlap. Reuse existing symbols; batch edit, test and commit in small compiling slices, shared \
-interfaces first. After a parallel wave run diff(from,to,seam_signals: true); consolidate only \
-flagged symbols and callers. Do NOT create Git worktrees.";
-
-/// Agent instructions for the tools advertised by `profile`.
-#[must_use]
-pub fn instructions_for_profile(profile: ToolProfile) -> &'static str {
-    match profile {
-        ToolProfile::Sgp => SACE_MCP_SGP_INSTRUCTIONS,
-        ToolProfile::Core | ToolProfile::Graph | ToolProfile::Full => SACE_MCP_AGENT_INSTRUCTIONS,
-    }
-}
 
 pub mod scratch_gc;
 pub mod sgp_session;
@@ -3532,3 +3492,5 @@ pub fn text_import_candidates(root: &str) -> Result<Option<Vec<String>>, String>
         .discover(Path::new(root))
         .map(Some)
 }
+
+pub mod bloat_audit;

@@ -20,38 +20,19 @@ use sha2::{Digest as _, Sha256};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use tower::ServiceExt as _;
-
-struct ScratchDir(PathBuf);
-
-impl ScratchDir {
-    fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("sace-dashboard-v3-{}-{id}", std::process::id()));
-        std::fs::create_dir(&path).expect("create dashboard test directory");
-        Self(path)
-    }
-}
-
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 struct TestServer {
     router: Router,
     state: AppState,
-    scratch: ScratchDir,
+    scratch: sace_host::ScratchDir,
 }
 
 impl TestServer {
     fn new() -> Self {
-        let scratch = ScratchDir::new();
-        let data_dir = scratch.0.join("data");
+        let scratch = sace_host::ScratchDir::new("sace-dashboard-v3")
+            .expect("create dashboard test directory");
+        let data_dir = scratch.path().join("data");
         let mut registry_config = RegistryConfig::new(data_dir.clone());
         registry_config.compiler.max_workers = 1;
         let registry = RepoRegistry::open(registry_config, Arc::new(SystemClock))
@@ -673,7 +654,7 @@ async fn streamed_folder_upload_resumes_chunks_then_finalizes() {
 }
 
 fn seed_rust_repo_with_source(server: &TestServer, source: &str) -> (SqliteStore, String, String) {
-    let root = server.scratch.0.join("fixture");
+    let root = server.scratch.path().join("fixture");
     std::fs::create_dir_all(root.join("src")).expect("create Rust fixture source directory");
     std::fs::write(
         root.join("Cargo.toml"),
@@ -793,8 +774,8 @@ async fn export_pr_endpoint_enforces_commit_role_and_returns_report_for_ui() {
     let reader = server.token("ui-reader", Role::Read);
     let committer = server.token("ui-committer", Role::Commit);
 
-    let remote = server.scratch.0.join("origin.git");
-    let root = server.scratch.0.join("fixture");
+    let remote = server.scratch.path().join("origin.git");
+    let root = server.scratch.path().join("fixture");
     std::fs::create_dir(&root).expect("create git fixture root");
     let git = |dir: &Path, args: &[&str]| {
         let out = sace_host::command("git")
@@ -814,7 +795,7 @@ async fn export_pr_endpoint_enforces_commit_role_and_returns_report_for_ui() {
             .to_owned()
     };
     git(
-        &server.scratch.0,
+        server.scratch.path(),
         &["init", "--bare", "-b", "main", "origin.git"],
     );
     git(&root, &["init", "-b", "main"]);
@@ -940,7 +921,7 @@ async fn status_reports_the_resolved_bridges_git_target() {
         .expect("seed the configured tracking ref");
     let local = server
         .scratch
-        .0
+        .path()
         .join("data")
         .join(sace_mcp::repo_config::local_file_name("fixture"));
     std::fs::write(

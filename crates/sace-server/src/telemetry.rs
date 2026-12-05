@@ -184,7 +184,7 @@ impl MetricEvent {
             } else {
                 branch(tool, args)
             },
-            staged_symbols: matches!(tool, "stage_batch" | "apply_edits")
+            staged_symbols: (tool == "stage_batch")
                 .then(|| args["ops"].as_array().map(Vec::len))
                 .flatten(),
             test_command: match tool {
@@ -334,7 +334,7 @@ fn tool_name(name: &Value) -> &str {
         return "invalid_tool";
     };
     let names = NAMES.get_or_init(|| {
-        sace_mcp::McpServer::tool_schemas_for(sace_mcp::ToolProfile::Full)
+        sace_mcp::McpServer::tool_schemas()
             .as_array()
             .into_iter()
             .flatten()
@@ -1588,7 +1588,7 @@ mod tests {
         assert!(!serialized.contains("secret"));
         assert!(!serialized.contains("/private/"));
 
-        let params = json!({"name": "apply_edits", "arguments": {"ops": [{}, {}]}});
+        let params = json!({"name": "stage_batch", "arguments": {"ops": [{}, {}]}});
         let response = json!({
             "ok": false,
             "result": {"code": "WriteConflict", "error": "secret-body"},

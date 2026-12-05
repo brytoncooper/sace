@@ -1249,12 +1249,12 @@ mod tests {
         let links = {
             let outside = temp.dir("outside");
             let link = temp.0.join(format!("sace-run-tests-{DEAD}-9"));
-            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            sace_host::link_any(&outside, &link).unwrap();
             let target_link = temp
                 .0
                 .join(TARGET_ROOT)
                 .join(format!("{HASH}-p{}", DEAD - 2));
-            std::os::unix::fs::symlink(&outside, &target_link).unwrap();
+            sace_host::link_any(&outside, &target_link).unwrap();
             vec![link, target_link]
         };
         let probe = FakeProbe(BTreeMap::from([

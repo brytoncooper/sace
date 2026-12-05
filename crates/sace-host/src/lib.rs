@@ -4,8 +4,10 @@
 //! in ONE place (#221), so adapters, `sace-mcp` and `sace-server` stop re-implementing them
 //! without the fixes:
 //!
-//! - [`plain_path`]: no verbatim `\\?\` path is ever handed to a child process (`cmd.exe`, which
-//!   runs every `.cmd` shim, silently falls back to `C:\Windows` for one).
+//! - [`plain_path`] / [`canonical_plain`] / [`path_to_uri`]: no verbatim `\\?\` path is ever
+//!   handed to a child process (`cmd.exe`, which runs every `.cmd` shim, silently falls back to
+//!   `C:\Windows` for one), and RFC 8089 `file:` URIs handle drive letters, verbatim prefixes,
+//!   and UNC paths consistently.
 //! - [`link_any`]: a symlink, or on Windows without symlink privilege (os error 1314) an NTFS
 //!   junction for a directory and a copy for a file.
 //! - [`resolve_program`]: a project's own `node_modules/.bin` / `.venv` tools first, then
@@ -23,9 +25,20 @@
 //!   TypeScript and Python adapters share (a parent body holds only its own text; each child's
 //!   slot lives in its `order_rank`, relative to the parent's own members), replacing the three
 //!   per-adapter marker-comment protocols.
+//! - [`ScratchDir`]: the ONE cross-platform RAII scratch directory (PID + atomic counter +
+//!   Unix `0o700` + short per-user Windows temp root).
 //!
 //! Std-only and `unsafe`-free. Unlike `sace-engine`, this crate exists to touch the host: it is
 //! never a dependency of `sace-model` or `sace-engine`.
+
+mod discovery;
+mod link;
+mod member_slots;
+mod path;
+mod process;
+mod program;
+mod scratch;
+mod spawn;
 
 pub use discovery::{
     DEFAULT_GIT_TIMEOUT, GitListing, Listing, Loaded, Rejection, RootGitignore, WorkspaceDiscovery,
@@ -35,18 +48,14 @@ pub use link::{junction, link_any};
 pub use member_slots::{
     Cut, MemberLayout, SLOT_RANK_FLAG, cut_children, is_slot_rank, place_children, slot_separator,
 };
-pub use path::{canonical_plain, home_dir, home_dir_from, plain_path, strip_verbatim_drive};
+pub use path::{
+    canonical_plain, home_dir, home_dir_from, path_text_to_uri, path_to_uri, plain_path,
+    strip_verbatim_drive,
+};
 pub use process::{PidLiveness, pid_alive, pid_liveness};
 pub use program::{ProjectBins, command, find_program, program_command, resolve_program};
+pub use scratch::ScratchDir;
 pub use spawn::{
     BoundedExit, kill_group_args, kill_tree, spawn_bounded, spawn_in_group,
     spawn_in_group_with_stdin, timeout_from_env, timeout_from_value, wait_bounded,
 };
-
-mod discovery;
-mod link;
-mod member_slots;
-mod path;
-mod process;
-mod program;
-mod spawn;

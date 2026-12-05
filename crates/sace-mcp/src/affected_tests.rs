@@ -195,7 +195,7 @@ fn write_manifest(
 fn write_artifact(root: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     const MANIFEST_HEADER: &[u8] = b"{\n  \"schema_version\": 1,\n  \"base_commit\": ";
     static TEMP_ID: AtomicU64 = AtomicU64::new(0);
-    let root = root.canonicalize()?;
+    let root = sace_host::canonical_plain(root)?;
     let mut directory = root.clone();
     let mut parts = path.iter().peekable();
     let filename = loop {
@@ -217,7 +217,7 @@ fn write_artifact(root: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()>
             ));
         }
     };
-    let directory = directory.canonicalize()?;
+    let directory = sace_host::canonical_plain(&directory)?;
     let relative = directory
         .strip_prefix(root)
         .map_err(|_| std::io::Error::other("artifact parent escapes the repository"))?;
@@ -494,7 +494,7 @@ mod tests {
     #[cfg(unix)]
     fn export_pr_rejects_symlinked_artifact_parents() {
         let (repo, mut server, mut store) = export_fixture();
-        std::os::unix::fs::symlink(repo.0.join(".git"), repo.0.join("link")).unwrap();
+        sace_host::link_any(&repo.0.join(".git"), &repo.0.join("link")).unwrap();
         let response = export(
             &mut server,
             &mut store,

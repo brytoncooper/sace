@@ -22,8 +22,8 @@
 //! shrinks below what running jobs already hold, `used_mb` may exceed it until they end; no NEW
 //! heavy job is admitted until `used_mb + weight <= effective_budget_mb` again.
 
-use crate::mcp_http::{rpc_code, rpc_error};
 use crate::pressure::PressureLevel;
+use crate::sgp_http::{rpc_code, rpc_error};
 use sace_mcp::tool_registry::ToolLane;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -821,7 +821,7 @@ mod admission_tests {
         COMPILE_WEIGHT_MB, JobLane, LaneScheduler, RejectReason, TestClass,
         admission_rejected_reply, run_tests_class, tool_lane,
     };
-    use crate::mcp_http::rpc_code;
+    use crate::sgp_http::rpc_code;
     use serde_json::json;
     use std::sync::Arc;
 

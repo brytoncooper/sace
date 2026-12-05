@@ -1,8 +1,11 @@
-//! Scoped Python validation over the projected snapshot.
-
 use sace_adapter_config::ConfigAdapter;
+use sace_adapter_config::toml::{Value as TomlValue, parse_table};
 use sace_engine::LanguageAdapter;
-use sace_host::{ProjectBins, plain_path, resolve_program, spawn_bounded, timeout_from_env};
+use sace_engine::adapter::{VALIDATION_INPUT_KIND, matches_validation_auxiliary_file};
+use sace_host::{
+    ProjectBins, ScratchDir, canonical_plain, link_any, plain_path, resolve_program, spawn_bounded,
+    timeout_from_env,
+};
 use sace_model::{Diagnostic, Snapshot, SymbolId, SymbolMapEntry};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,7 +15,6 @@ use std::io::{self, Read, Seek};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitStatus;
 use std::time::Duration;
-use tempfile::TempDir;
 
 pub(crate) const AUXILIARY_FILES: [&str; 5] = [
     "pyproject.toml",
@@ -73,35 +75,68 @@ struct Finding {
     message: String,
 }
 
+#[derive(Default)]
 struct FileProjection {
     source: String,
     map: Vec<SymbolMapEntry>,
+    checked: Option<SymbolId>,
+    roots: BTreeSet<SymbolId>,
 }
 
 pub(crate) fn validate_scoped(
     adapter: &impl LanguageAdapter,
+    repo_root: Option<&Path>,
     snapshot: &Snapshot,
     to_check: &BTreeSet<SymbolId>,
 ) -> Result<(), Vec<Diagnostic>> {
-    let scoped: BTreeSet<&str> = to_check
-        .iter()
-        .filter_map(|id| snapshot.symbols.get(id))
-        .filter(|sv| sv.alive && sv.language == adapter.language())
-        .map(|sv| sv.symbol_id.as_str())
-        .collect();
-    let Some(anchor) = scoped.first().copied() else {
+    let auxiliary: Vec<String> = AUXILIARY_FILES.into_iter().map(str::to_owned).collect();
+    let mut scoped: BTreeSet<&str> = BTreeSet::new();
+    let mut checked_by_ctr: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut checked_config: Option<&str> = None;
+    for id in to_check {
+        let Some(sv) = snapshot.symbols.get(id).filter(|sv| sv.alive) else {
+            continue;
+        };
+        if sv.language == adapter.language() {
+            scoped.insert(sv.symbol_id.as_str());
+            checked_by_ctr
+                .entry(sv.container_id.as_str())
+                .or_insert(sv.symbol_id.as_str());
+        } else if snapshot
+            .containers
+            .get(&sv.container_id)
+            .is_some_and(|c| matches_validation_auxiliary_file(&c.path_meta, &auxiliary))
+        {
+            checked_config.get_or_insert(sv.symbol_id.as_str());
+        }
+    }
+    let Some(anchor) = scoped.first().copied().or(checked_config) else {
         return Ok(());
     };
+    let check_all = checked_config.is_some();
     let on_error = |message| vec![diagnostic(anchor, 1, message)];
-    let targets: BTreeSet<&str> = scoped
-        .iter()
-        .filter_map(|id| snapshot.symbols.get(*id))
-        .map(|sv| sv.container_id.as_str())
+    let live_containers: BTreeSet<&str> = snapshot
+        .live_symbols()
+        .map(|(_, sv)| sv.container_id.as_str())
         .collect();
+    let targets: BTreeSet<&str> = if check_all {
+        snapshot
+            .containers
+            .values()
+            .filter(|c| {
+                c.language == adapter.language()
+                    && live_containers.contains(c.container_id.as_str())
+            })
+            .map(|c| c.container_id.as_str())
+            .collect()
+    } else {
+        checked_by_ctr.keys().copied().collect()
+    };
     let mut files = BTreeMap::new();
     let mut diagnostics = Vec::new();
     for id in &targets {
-        let projected = project(adapter, snapshot, id).map_err(on_error)?;
+        let projected =
+            project(adapter, snapshot, id, checked_by_ctr.get(id).copied()).map_err(on_error)?;
         for (path, file) in projected {
             let parsed = ruff_python_parser::parse_unchecked(
                 &file.source,
@@ -111,18 +146,18 @@ pub(crate) fn validate_scoped(
                 let offset = usize::from(error.location.start());
                 if let Some(diag) = file.syntax_error(offset, error.error.to_string(), &scoped) {
                     diagnostics.push(diag);
-                } else if file
-                    .map_entry(offset)
-                    .is_none_or(|entry| entry.symbol_id.is_none())
-                    && let Some(id) = scoped.iter().find(|sid| {
-                        snapshot
-                            .symbols
-                            .get(**sid)
-                            .is_some_and(|sv| sv.container_id == *id)
-                    })
+                } else if check_all
+                    || file
+                        .map_entry(offset)
+                        .is_none_or(|entry| entry.symbol_id.is_none())
                 {
+                    let target = checked_by_ctr.get(id).copied().unwrap_or(anchor);
                     let line = lines_before(&file.source, offset);
-                    diagnostics.push(diagnostic(id, 1, format!("{path}:{line}: {}", error.error)));
+                    diagnostics.push(diagnostic(
+                        target,
+                        1,
+                        format!("{path}:{line}: {}", error.error),
+                    ));
                 }
             }
             files.insert(path, file);
@@ -131,12 +166,28 @@ pub(crate) fn validate_scoped(
     if !diagnostics.is_empty() {
         return Err(diagnostics);
     }
-    let root = std::env::var_os("SACE_REPO_ROOT")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
+    let root = repo_root
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            std::env::var_os("SACE_REPO_ROOT")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+        })
         .or_else(|| std::env::current_dir().ok());
     let checks = checkers(root.as_deref().map(ProjectBins::only)).map_err(on_error)?;
     if checks.is_empty() {
+        // Graceful syntax-only fallback when no external type checker is installed, unless the
+        // operator opts into fail-closed checking via `SACE_PY_REQUIRE_CHECKER=1` (#222 M9).
+        if std::env::var("SACE_PY_REQUIRE_CHECKER")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        {
+            return Err(on_error(
+                "no Python type checker found (tried ty, pyrefly, pyright, mypy in .venv, \
+                 node_modules/.bin, and PATH); install one or unset SACE_PY_REQUIRE_CHECKER"
+                    .into(),
+            ));
+        }
         return Ok(());
     }
 
@@ -147,22 +198,18 @@ pub(crate) fn validate_scoped(
     for container in snapshot.containers.values() {
         if container.language == adapter.language()
             && !targets.contains(container.container_id.as_str())
-            && container
-                .members
-                .iter()
-                .any(|id| snapshot.symbols.get(id).is_some_and(|sv| sv.alive))
+            && live_containers.contains(container.container_id.as_str())
         {
-            files.extend(project(adapter, snapshot, &container.container_id).map_err(on_error)?);
+            files.extend(
+                project(adapter, snapshot, &container.container_id, None).map_err(on_error)?,
+            );
         }
     }
-    let scratch = tempfile::Builder::new()
-        .prefix("sace-py-check-")
-        .tempdir()
-        .map_err(|error| {
-            on_error(format!(
-                "could not create Python checker workspace: {error}"
-            ))
-        })?;
+    let scratch = ScratchDir::new("sace-py-check").map_err(|error| {
+        on_error(format!(
+            "could not create Python checker workspace: {error}"
+        ))
+    })?;
     for (path, file) in &files {
         write_input(&scratch, path, &file.source).map_err(on_error)?;
     }
@@ -170,7 +217,8 @@ pub(crate) fn validate_scoped(
     for (path, contents) in &configs {
         write_input(&scratch, path, contents).map_err(on_error)?;
     }
-    let canonical_root = scratch.path().canonicalize().ok();
+    link_host_venv(root.as_deref(), &scratch, &files, &configs);
+    let canonical_root = canonical_plain(scratch.path()).ok();
     let timeout = timeout_from_env("SACE_PY_EXTERNAL_TIMEOUT_MS", CHECK_TIMEOUT);
     let mut last_failure = None;
     for (checker, program) in checks {
@@ -201,7 +249,9 @@ pub(crate) fn validate_scoped(
                             .find_map(|(name, file)| (Path::new(name) == path).then_some(file))
                     });
                     if let Some(file) = file {
-                        if let Some(diag) = file.checker_error(finding, &scoped) {
+                        if let Some(diag) =
+                            checker_error_with_fallback(file, finding, &scoped, check_all, anchor)
+                        {
                             diagnostics.push(diag);
                         }
                     } else {
@@ -236,14 +286,28 @@ fn project(
     adapter: &impl LanguageAdapter,
     snapshot: &Snapshot,
     id: &str,
+    checked: Option<&str>,
 ) -> Result<BTreeMap<String, FileProjection>, String> {
     let mut projection = adapter.project_container(snapshot, &id.to_owned())?;
+    let roots: BTreeSet<SymbolId> = snapshot
+        .live_symbols()
+        .filter(|(_, sv)| sv.container_id == id && sv.kind == "import")
+        .map(|(sid, _)| sid.clone())
+        .collect();
     Ok(projection
         .files
         .into_iter()
         .map(|(path, source)| {
             let map = projection.maps.remove(&path).unwrap_or_default();
-            (path, FileProjection { source, map })
+            (
+                path,
+                FileProjection {
+                    source,
+                    map,
+                    checked: checked.map(str::to_owned),
+                    roots: roots.clone(),
+                },
+            )
         })
         .collect())
 }
@@ -281,27 +345,64 @@ impl FileProjection {
         ))
     }
 
+    #[cfg(test)]
     fn checker_error(&self, finding: Finding, scoped: &BTreeSet<&str>) -> Option<Diagnostic> {
-        let line = usize::try_from(finding.line).ok()?.checked_sub(1)?;
-        let offset = if line == 0 {
-            0
-        } else {
-            self.source.match_indices('\n').nth(line - 1)?.0 + 1
-        };
-        let line = self.source[offset..].split('\n').next()?;
-        let mut units = 0;
-        let column = line
-            .char_indices()
-            .find_map(|(byte, ch)| {
-                if units >= finding.column {
-                    return Some(byte);
-                }
-                units += if finding.utf16 { ch.len_utf16() } else { 1 };
-                None
-            })
-            .unwrap_or(line.len());
-        self.syntax_error(offset + column, finding.message, scoped)
+        checker_error_with_fallback(self, finding, scoped, false, "")
     }
+}
+
+fn checker_error_with_fallback(
+    file: &FileProjection,
+    finding: Finding,
+    scoped: &BTreeSet<&str>,
+    check_all: bool,
+    fallback: &str,
+) -> Option<Diagnostic> {
+    let line = usize::try_from(finding.line).ok()?.checked_sub(1)?;
+    let offset = if line == 0 {
+        0
+    } else {
+        file.source.match_indices('\n').nth(line - 1)?.0 + 1
+    };
+    let line_text = file.source[offset..].split('\n').next()?;
+    let mut units = 0;
+    let column = line_text
+        .char_indices()
+        .find_map(|(byte, ch)| {
+            if units >= finding.column {
+                return Some(byte);
+            }
+            units += if finding.utf16 { ch.len_utf16() } else { 1 };
+            None
+        })
+        .unwrap_or(line_text.len());
+    let byte = offset + column;
+    if let Some(diag) = file.syntax_error(byte, finding.message.clone(), scoped) {
+        return Some(diag);
+    }
+    let entry = file.map_entry(byte);
+    let entry_symbol = entry.and_then(|e| e.symbol_id.as_deref());
+    if check_all {
+        let target = entry_symbol.or(file.checked.as_deref()).unwrap_or(fallback);
+        return Some(diagnostic(target, finding.line.max(1), finding.message));
+    }
+    // Surface unchecked module-level import and header diagnostics on the file's checked
+    // symbol (or fallback) rather than silently dropping root causes (#137).
+    if let Some(sym) = entry_symbol {
+        if file.roots.contains(sym) {
+            let target = file.checked.as_deref().unwrap_or(fallback);
+            if !target.is_empty() {
+                return Some(diagnostic(
+                    target,
+                    1,
+                    format!("module import: {}", finding.message),
+                ));
+            }
+        }
+        return None;
+    }
+    let target = file.checked.as_deref().unwrap_or(fallback);
+    (!target.is_empty()).then(|| diagnostic(target, 1, finding.message))
 }
 
 fn diagnostic(id: &str, line: u32, message: String) -> Diagnostic {
@@ -325,27 +426,35 @@ fn lines_before(source: &str, offset: usize) -> u32 {
 
 fn projected_configs(snapshot: &Snapshot) -> Result<BTreeMap<String, String>, String> {
     let config = ConfigAdapter;
+    let auxiliary: Vec<String> = AUXILIARY_FILES.into_iter().map(str::to_owned).collect();
+    let live_containers: BTreeSet<&str> = snapshot
+        .live_symbols()
+        .map(|(_, sv)| sv.container_id.as_str())
+        .collect();
     let mut files = BTreeMap::new();
     for container in snapshot.containers.values() {
-        let path = Path::new(&container.path_meta);
-        if path
-            .file_name()
-            .and_then(OsStr::to_str)
-            .is_none_or(|name| !AUXILIARY_FILES.contains(&name))
-            || container
-                .members
-                .iter()
-                .all(|id| snapshot.symbols.get(id).is_none_or(|sv| !sv.alive))
+        let path = &container.path_meta;
+        if !matches_validation_auxiliary_file(path, &auxiliary)
+            || !live_containers.contains(container.container_id.as_str())
         {
             continue;
         }
-        let projection = config.project_container(snapshot, &container.container_id)?;
-        files.extend(projection.files);
+        if container.kind == VALIDATION_INPUT_KIND || container.language == "text" {
+            let text = snapshot
+                .live_symbols()
+                .find(|(_, sv)| sv.container_id == container.container_id)
+                .map(|(_, sv)| sv.body.clone())
+                .ok_or_else(|| format!("validation input {path:?} has no body"))?;
+            files.insert(path.clone(), text);
+        } else {
+            let projection = config.project_container(snapshot, &container.container_id)?;
+            files.extend(projection.files);
+        }
     }
     Ok(files)
 }
 
-fn write_input(scratch: &TempDir, path: &str, source: &str) -> Result<(), String> {
+fn write_input(scratch: &ScratchDir, path: &str, source: &str) -> Result<(), String> {
     let relative = Path::new(path);
     if path.is_empty()
         || relative
@@ -362,6 +471,33 @@ fn write_input(scratch: &TempDir, path: &str, source: &str) -> Result<(), String
     result.map_err(|error| format!("could not materialize Python checker input {path:?}: {error}"))
 }
 
+/// Expose the checkout's read-only `.venv` (host-installed dependencies) inside the isolated
+/// scratch workspace without copying any tracked source or config files from disk (#137).
+fn link_host_venv(
+    root: Option<&Path>,
+    scratch: &ScratchDir,
+    files: &BTreeMap<String, FileProjection>,
+    configs: &BTreeMap<String, String>,
+) {
+    let Some(root) = root.filter(|dir| dir.is_dir()) else {
+        return;
+    };
+    if files
+        .keys()
+        .chain(configs.keys())
+        .any(|p| p == ".venv" || p.starts_with(".venv/"))
+    {
+        return;
+    }
+    let venv = root.join(".venv");
+    if !venv.is_dir() {
+        return;
+    }
+    if let Ok(canonical) = canonical_plain(&venv) {
+        let _ = link_any(&canonical, &scratch.path().join(".venv"));
+    }
+}
+
 fn checkers(project: Option<ProjectBins<'_>>) -> Result<Vec<(Checker, OsString)>, String> {
     let mut candidates = vec![
         (Checker::Ty, OsString::from("ty")),
@@ -369,8 +505,11 @@ fn checkers(project: Option<ProjectBins<'_>>) -> Result<Vec<(Checker, OsString)>
     ];
     if let Some(configured) = std::env::var_os("SACE_PY_CHECKER").filter(|value| !value.is_empty())
     {
-        let basename = Path::new(&configured).file_stem().and_then(OsStr::to_str);
-        let parser = match basename {
+        let basename = Path::new(&configured)
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .map(str::to_ascii_lowercase);
+        let parser = match basename.as_deref() {
             Some("ty") => Checker::Ty,
             Some("pyrefly") => Checker::Pyrefly,
             Some("mypy") => Checker::Mypy,
@@ -419,7 +558,7 @@ fn find_executable(name: &OsStr, project: Option<ProjectBins<'_>>) -> Option<Pat
 }
 
 fn check_project(
-    scratch: &TempDir,
+    scratch: &ScratchDir,
     checker: Checker,
     program: &OsStr,
     targets: &[String],
@@ -427,8 +566,17 @@ fn check_project(
 ) -> Result<(ExitStatus, Vec<Finding>), String> {
     let program_name = Path::new(program).display();
     let run = || -> io::Result<_> {
-        let mut stdout = tempfile::tempfile()?;
-        let mut stderr = tempfile::tempfile()?;
+        let io_dir = ScratchDir::new("sace-py-io")?;
+        let mut stdout = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(io_dir.path().join("stdout"))?;
+        let mut stderr = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(io_dir.path().join("stderr"))?;
         let workdir = plain_path(scratch.path());
         let mut command = sace_host::command(program);
         command
@@ -601,8 +749,7 @@ fn check_config_safety(checker: Checker, configs: &BTreeMap<String, String>) -> 
                     })
             }),
             (Checker::Mypy | Checker::Pyrefly, Some("pyproject.toml")) => {
-                let project = contents
-                    .parse::<toml::Table>()
+                let project = parse_table(contents)
                     .map_err(|error| format!("invalid Python checker config {path:?}: {error}"))?;
                 let tool = if checker == Checker::Mypy {
                     "mypy"
@@ -612,7 +759,7 @@ fn check_config_safety(checker: Checker, configs: &BTreeMap<String, String>) -> 
                 let options = project
                     .get("tool")
                     .and_then(|tools| tools.get(tool))
-                    .and_then(toml::Value::as_table);
+                    .and_then(TomlValue::as_table);
                 options.is_some_and(|options| match checker {
                     Checker::Mypy => ["plugins", "python_executable"]
                         .iter()
@@ -643,7 +790,7 @@ mod tests {
         use super::{ProjectBins, find_executable};
         use std::ffi::OsStr;
 
-        let repo = tempfile::tempdir().expect("scratch project");
+        let repo = sace_host::ScratchDir::new("sace-py-test").expect("scratch project");
         let bin = if cfg!(windows) { "Scripts" } else { "bin" };
         let venv = repo.path().join(".venv").join(bin);
         std::fs::create_dir_all(&venv).expect("venv bin directory");
@@ -667,7 +814,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::time::Duration;
 
-        let scratch = tempfile::tempdir().expect("scratch project");
+        let scratch = sace_host::ScratchDir::new("sace-py-test").expect("scratch project");
         let script = scratch.path().join("checker");
         std::fs::write(
             &script,
@@ -806,6 +953,7 @@ mod tests {
                 },
             ],
             source,
+            ..FileProjection::default()
         };
         let scoped = BTreeSet::from(["second"]);
         let finding = |line| Finding {
@@ -825,7 +973,7 @@ mod tests {
 
     #[test]
     fn checker_mirror_rejects_unsafe_paths_and_executable_config() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = sace_host::ScratchDir::new("sace-py-test").unwrap();
         for path in [
             "",
             "../outside.py",
@@ -841,5 +989,141 @@ mod tests {
                 .into(),
         )]);
         assert!(check_config_safety(Checker::Mypy, &configs).is_err());
+    }
+}
+
+#[cfg(test)]
+mod snapshot_boundary_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, reason = "unit test setup")]
+
+    use super::{
+        BTreeMap, BTreeSet, FileProjection, Finding, ScratchDir, checker_error_with_fallback,
+        link_host_venv, projected_configs,
+    };
+    use sace_model::{Container, Contract, Snapshot, SymbolMapEntry, SymbolVersion};
+    use std::fs;
+
+    #[test]
+    fn projected_configs_reads_text_and_newly_staged_config_containers() {
+        let mut sym = SymbolVersion {
+            symbol_id: "sym_pyproj".into(),
+            alive: true,
+            language: "text".into(),
+            kind: "document".into(),
+            display_name: "pyproject.toml".into(),
+            namespace: "file".into(),
+            container_id: "ctr_pyproj".into(),
+            parent_id: None,
+            visibility: "pub".into(),
+            body: "[project]\nname = \"demo\"\n".into(),
+            doc: String::new(),
+            contract: Contract::new("text", ""),
+            refs: BTreeSet::new(),
+            order_rank: 1,
+            body_hash: String::new(),
+            version_hash: String::new(),
+            body_commit: String::new(),
+            meta_commit: String::new(),
+            last_commit: String::new(),
+            sym_ver: 0,
+            source_line: None,
+        };
+        sym.rehash();
+        // Deliberately leave `members` empty to simulate a newly staged container in an overlay.
+        let ctr = Container::new("ctr_pyproj", "text", "document", "pyproject.toml", false);
+        let snap = Snapshot::from_maps(
+            BTreeMap::from([("sym_pyproj".into(), sym)]),
+            BTreeMap::from([("ctr_pyproj".into(), ctr)]),
+        );
+        let configs = projected_configs(&snap).unwrap();
+        assert_eq!(
+            configs.get("pyproject.toml").map(String::as_str),
+            Some("[project]\nname = \"demo\"\n")
+        );
+    }
+
+    #[test]
+    fn checker_error_surfaces_unchecked_import_and_header_roots_while_ignoring_siblings() {
+        let source = "from .missing import x\n\ndef sibling() -> int:\n    return 'bad'\n\ndef checked() -> int:\n    return 1\n";
+        let sib_at = source.find("def sibling").unwrap();
+        let chk_at = source.find("def checked").unwrap();
+        let file = FileProjection {
+            source: source.into(),
+            map: vec![
+                SymbolMapEntry {
+                    start_byte: 0,
+                    end_byte: sib_at,
+                    symbol_id: Some("imp_0".into()),
+                    line_offset: 1,
+                },
+                SymbolMapEntry {
+                    start_byte: sib_at,
+                    end_byte: chk_at,
+                    symbol_id: Some("sibling".into()),
+                    line_offset: 1,
+                },
+                SymbolMapEntry {
+                    start_byte: chk_at,
+                    end_byte: source.len(),
+                    symbol_id: Some("checked".into()),
+                    line_offset: 1,
+                },
+            ],
+            checked: Some("checked".into()),
+            roots: BTreeSet::from(["imp_0".into()]),
+        };
+        let scoped = BTreeSet::from(["checked"]);
+        let import_err = checker_error_with_fallback(
+            &file,
+            Finding {
+                path: "mod.py".into(),
+                line: 1,
+                column: 5,
+                utf16: false,
+                message: "unresolved import".into(),
+            },
+            &scoped,
+            false,
+            "checked",
+        )
+        .expect("unchecked import root error must surface");
+        assert_eq!(import_err.symbol_id, "checked");
+        assert!(import_err.message.starts_with("module import: "));
+
+        // Unchecked sibling declaration stays ignored.
+        assert!(
+            checker_error_with_fallback(
+                &file,
+                Finding {
+                    path: "mod.py".into(),
+                    line: 4,
+                    column: 11,
+                    utf16: false,
+                    message: "invalid return".into(),
+                },
+                &scoped,
+                false,
+                "checked",
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn link_host_venv_exposes_host_venv_without_copying_disk_sources() {
+        let repo = ScratchDir::new("sace-py-venv-repo").unwrap();
+        fs::create_dir_all(repo.path().join(".venv/lib")).unwrap();
+        fs::write(repo.path().join(".venv/pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        fs::write(repo.path().join("untracked_broken.py"), "def bad(:").unwrap();
+
+        let scratch = ScratchDir::new("sace-py-venv-scratch").unwrap();
+        link_host_venv(
+            Some(repo.path()),
+            &scratch,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+        assert!(scratch.path().join(".venv/pyvenv.cfg").is_file());
+        assert!(!scratch.path().join("untracked_broken.py").exists());
     }
 }

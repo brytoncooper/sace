@@ -609,7 +609,7 @@ impl McpServer {
     ) -> (
         crate::ToolResponse,
         BTreeSet<SymbolId>,
-        Option<crate::apply_edits::SessionCursor>,
+        Option<crate::sgp_session::SessionCursor>,
     ) {
         self.sessions.remove(DETACHED_READ_SESSION);
         let request = crate::ToolRequest {
@@ -644,7 +644,7 @@ impl McpServer {
     pub fn piggyback_warnings(
         store: &dyn ObjectStore,
         adapter: &dyn LanguageAdapter,
-        cursor: &mut crate::apply_edits::SessionCursor,
+        cursor: &mut crate::sgp_session::SessionCursor,
         params: &Value,
         reads: &BTreeSet<SymbolId>,
     ) -> sace_engine::WarningDelivery {
@@ -660,7 +660,7 @@ impl McpServer {
     pub fn take_warning_cursor(
         &mut self,
         session_id: &str,
-    ) -> Option<crate::apply_edits::SessionCursor> {
+    ) -> Option<crate::sgp_session::SessionCursor> {
         self.sessions.remove(session_id)
     }
 
@@ -668,7 +668,7 @@ impl McpServer {
     pub fn put_warning_cursor(
         &mut self,
         session_id: &str,
-        cursor: crate::apply_edits::SessionCursor,
+        cursor: crate::sgp_session::SessionCursor,
     ) {
         self.sessions.insert(session_id.to_string(), cursor);
     }

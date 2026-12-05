@@ -1357,6 +1357,14 @@ check_git_export_safety() {
   tlc $f "reachable: auto_sync overtakes export, no regression"    git_export_safety_real "not(obsSyncOvertookExport)" violation
   tlc $f "reachable: target checkout fast-forwarded"               git_export_safety_real "not(obsWorktreeAdvanced)" violation
   tlc $f "reachable: receipt recorded for landed export"           git_export_safety_real "not(obsReceiptRecorded)" violation
+  tlc $f "real (#307): surgical fail-closed invariants (exhaustive)" surgical_export_safety_real "invSurgicalAll" ok
+  tlc $f "bug (#307): skip base-SHA check -> drifted export"       surgical_export_safety_bug_skip_base_sha "invBaseShaSound" violation
+  tlc $f "bug (#307): fallback overwrite  -> newer commit clobber" surgical_export_safety_bug_fallback_overwrite "invNoClobberNewer" violation
+  tlc $f "bug (#307): non-atomic export   -> partial write"        surgical_export_safety_bug_non_atomic "invAtomicZeroWriteOnRefusal" violation
+  tlc $f "reachable (#307): clean surgical export"                 surgical_export_safety_real "not(obsCleanExport)" violation
+  tlc $f "reachable (#307): brand-new file exported"               surgical_export_safety_real "not(obsBrandNewFileExported)" violation
+  tlc $f "reachable (#307): anchored branch export on drift"       surgical_export_safety_real "not(obsAnchoredExportOnDrift)" violation
+  tlc $f "reachable (#307): drift refused with zero clobber"       surgical_export_safety_real "not(obsRefusedOnDrift)" violation
   echo
 }
 

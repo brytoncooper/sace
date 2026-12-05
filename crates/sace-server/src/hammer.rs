@@ -25,7 +25,6 @@ use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST, RETRY_AFTER};
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::http1::SendRequest;
-use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -653,24 +652,7 @@ fn tls_client_config(ca_pem: Option<&Path>) -> Result<Arc<rustls::ClientConfig>,
     let path = ca_pem.ok_or_else(|| {
         "https:// endpoints need --ca <pem> (no public root store is bundled)".to_string()
     })?;
-    let pem = std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in rustls_pemfile::certs(&mut pem.as_slice()) {
-        let cert = cert.map_err(|e| format!("parsing {}: {e}", path.display()))?;
-        roots
-            .add(cert)
-            .map_err(|e| format!("trusting a CA of {}: {e}", path.display()))?;
-    }
-    if roots.is_empty() {
-        return Err(format!("{} holds no PEM certificate", path.display()));
-    }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("TLS configuration: {e}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(Arc::new(config))
+    crate::http_client::tls_config_with_ca_pem(path, false)
 }
 
 /// Connection factory shared by every virtual agent.
@@ -714,26 +696,21 @@ impl Transport {
                     .connect(name, tcp)
                     .await
                     .map_err(|e| HammerError::Transport(format!("TLS handshake: {e}")))?;
-                handshake(TokioIo::new(stream)).await
+                handshake(stream).await
             }
-            None => handshake(TokioIo::new(tcp)).await,
+            None => handshake(tcp).await,
         }
     }
 }
 
 /// HTTP/1.1 client handshake over `io`; the connection task runs until the sender is dropped.
-async fn handshake<T>(io: TokioIo<T>) -> Result<SendRequest<Full<Bytes>>, HammerError>
+async fn handshake<T>(stream: T) -> Result<SendRequest<Full<Bytes>>, HammerError>
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (sender, connection) = hyper::client::conn::http1::handshake(io)
+    crate::http_client::handshake_http1(stream)
         .await
-        .map_err(|e| HammerError::Transport(error_chain(&e)))?;
-    tokio::spawn(async move {
-        // A dropped or reset connection surfaces on the sender's next request.
-        let _closed = connection.await;
-    });
-    Ok(sender)
+        .map_err(|e| HammerError::Transport(error_chain(&e)))
 }
 
 /// Why one MCP request failed.

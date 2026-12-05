@@ -22,10 +22,10 @@ use sace_model::{
     Snapshot, SymbolId, SymbolVersion,
 };
 use sace_server::compiler_pool::CompilerPoolConfig;
-use sace_server::mcp_http::McpBackend;
 use sace_server::registry::{
     FAST_SLOT, GUARD_SLOT, LiveRouters, RegistryConfig, RepoHandle, RepoRegistry, worker_slot,
 };
+use sace_server::sgp_http::SgpBackend;
 use sace_sim::SplitMix64;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -118,6 +118,7 @@ fn call(handle: &RepoHandle, session: &str, tool: &str, args: &Value) -> Value {
         "params": { "name": tool, "arguments": args },
     });
     handle
+        // via SgpBackend
         .handle_jsonrpc(session, &msg)
         .unwrap_or_else(|| panic!("{tool}: a tools/call always replies"))
 }

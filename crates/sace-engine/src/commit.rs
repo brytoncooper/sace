@@ -728,18 +728,9 @@ fn contract_peer_seeds<'a>(
     Ok(out)
 }
 
-/// First-parent hops [`disk_drift_seeds`] walks from `HEAD` back to the import root (matches
-/// `SqliteStore`'s `changed_containers_between` delta-step bound: a longer history is unbounded
-/// there anyway).
-const MAX_DRIFT_HOPS: usize = 256;
-
-/// At most this many drifted containers join a validation slice; beyond it the drift set is
-/// dropped (pre-drift behaviour) rather than turning every `O(k)` slice into a bulk load.
-const MAX_DRIFT_SEEDS: usize = 1024;
-
 /// Containers where `target_ref`'s `HEAD` may differ from the on-disk checkout a language adapter
-/// mirrors its UNPROJECTED files from: every container changed since the ref's root (import)
-/// commit, via `ObjectStore::changed_containers_between` (`O(k)` on `SqliteStore`).
+/// mirrors its UNPROJECTED files from: every container changed since the ref's root (import) or
+/// last `git-sync:` commit, via `ObjectStore::changed_containers_between` (`O(k)` on `SqliteStore`).
 ///
 /// Why: a closure slice projects only the tx's containers and their dependency closure, and the
 /// adapter fills in every other file from disk. A sibling module committed to `main` but never
@@ -748,50 +739,99 @@ const MAX_DRIFT_SEEDS: usize = 1024;
 /// valid commit rejected (or a broken one accepted). Seeding every drifted container makes the
 /// projected slice agree with `HEAD` wherever `HEAD` differs from the imported checkout.
 ///
-/// `HEAD` (not the checked snapshot) is the target: the walk unions every delta layer back to
-/// the root, so it is a superset for any snapshot on the ref (ids absent there are skipped by the
-/// closure walk), and `SqliteStore` answers only for a synced head. Best effort and never an
-/// error: stores without delta commits (whose closure slice is the whole snapshot), histories
-/// past [`MAX_DRIFT_HOPS`], a store that cannot bound the set (e.g. a container path change, or
-/// a `gc_sweep` that compacted `HEAD` into a standalone base) and sets above [`MAX_DRIFT_SEEDS`]
-/// all yield no extra seeds.
-fn disk_drift_seeds(store: &dyn ObjectStore, target_ref: &str) -> BTreeSet<ContainerId> {
+/// Returns `Ok(Some(drift))` when the exact drift superset is bounded, or `Ok(None)` when the
+/// store cannot bound the delta cheaply (e.g. a container path change, a `gc_sweep` that compacted
+/// `HEAD` into a standalone base, a missing ancestor commit, or a history past the store's
+/// delta-chain walk). Callers MUST fall back to loading the full snapshot on `None` — never
+/// silently dropping drift (#137).
+fn disk_drift_seeds(
+    store: &dyn ObjectStore,
+    target_ref: &str,
+) -> Result<Option<BTreeSet<ContainerId>>, CommitError> {
     if !store.supports_delta_commit() {
-        return BTreeSet::new();
+        return Ok(Some(BTreeSet::new()));
     }
-    let Ok(head_cid) = store.get_ref(target_ref) else {
-        return BTreeSet::new();
+    let head_cid = match store.get_ref(target_ref) {
+        Ok(cid) => cid,
+        Err(StoreError::RefNotFound(_)) => return Ok(None),
+        Err(e) => return Err(e.into()),
     };
-    let Ok(head) = store.get_commit(&head_cid) else {
-        return BTreeSet::new();
+    let head = match store.get_commit(&head_cid) {
+        Ok(c) => c,
+        Err(StoreError::CommitNotFound(_)) => return Ok(None),
+        Err(e) => return Err(e.into()),
     };
-    let mut root_snapshot = None;
+    let mut visited = BTreeSet::new();
     let mut cur = head.clone();
-    for _ in 0..=MAX_DRIFT_HOPS {
-        // `sync_from_git` writes a standalone snapshot that matches the on-disk checkout, so
+    let root_snapshot = loop {
+        if !visited.insert(cur.commit_id.clone()) {
+            return Ok(None);
+        }
+        // `sync_from_git` writes a snapshot that matches the on-disk checkout, so
         // disk drift since the last sync starts here rather than at the original import root.
         if cur.agent_id.starts_with("git-sync:") {
-            root_snapshot = Some(cur.snapshot_id);
-            break;
+            break cur.snapshot_id;
         }
         match cur.parents.first() {
-            None => {
-                root_snapshot = Some(cur.snapshot_id);
-                break;
-            }
+            None => break cur.snapshot_id,
             Some(parent) => match store.get_commit(parent) {
                 Ok(c) => cur = c,
-                Err(_) => break,
+                Err(StoreError::CommitNotFound(_)) => return Ok(None),
+                Err(e) => return Err(e.into()),
             },
         }
-    }
-    let Some(root_snapshot) = root_snapshot else {
-        return BTreeSet::new();
     };
-    match store.changed_containers_between(&root_snapshot, &head.snapshot_id) {
-        Ok(Some(drift)) if drift.len() <= MAX_DRIFT_SEEDS => drift,
-        _ => BTreeSet::new(),
+    Ok(store.changed_containers_between(&root_snapshot, &head.snapshot_id)?)
+}
+
+/// Load the validation / analysis slice of `snapshot_id` seeded with `seeds`, every container
+/// drifted from the on-disk checkout since `tx.target_ref`'s import or last `git-sync:` commit
+/// ([`disk_drift_seeds`]), and every container matching `adapter.validation_auxiliary_files()`.
+///
+/// Never silently drops snapshot-vs-disk drift (#137): when [`disk_drift_seeds`] cannot bound
+/// the delta (`None`, e.g. a container rename, GC compaction into a standalone base, a missing
+/// ancestor commit, or a history longer than the store's delta-chain walk) or when `tx` itself
+/// touches a declared validation auxiliary file (e.g. `Cargo.toml`, `tsconfig.json`,
+/// `pyproject.toml`), this loads the full snapshot so tracked sources and configs always come
+/// from SACE rather than from a drifted on-disk checkout.
+fn load_slice_with_drift(
+    store: &dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    tx: &TxHandle,
+    snapshot_id: &str,
+    seeds: &mut BTreeSet<ContainerId>,
+) -> Result<Snapshot, CommitError> {
+    let auxiliary = adapter.validation_auxiliary_files();
+    if !auxiliary.is_empty() {
+        let staged_auxiliary = tx.container_writes.values().any(|ctr| {
+            crate::adapter::matches_validation_auxiliary_file(&ctr.path_meta, &auxiliary)
+        });
+        if staged_auxiliary {
+            return Ok(store.get_snapshot(snapshot_id)?);
+        }
+        if !seeds.is_empty()
+            && store
+                .get_containers_in_snapshot(snapshot_id, seeds)?
+                .values()
+                .any(|ctr| {
+                    crate::adapter::matches_validation_auxiliary_file(&ctr.path_meta, &auxiliary)
+                })
+        {
+            return Ok(store.get_snapshot(snapshot_id)?);
+        }
     }
+    let Some(drift) = disk_drift_seeds(store, &tx.target_ref)? else {
+        return Ok(store.get_snapshot(snapshot_id)?);
+    };
+    seeds.extend(drift);
+    if !auxiliary.is_empty() {
+        for path in store.container_paths_in_snapshot(snapshot_id)? {
+            if crate::adapter::matches_validation_auxiliary_file(&path, &auxiliary) {
+                seeds.extend(store.find_container_by_path_in_snapshot(snapshot_id, &path)?);
+            }
+        }
+    }
+    Ok(store.get_closure_snapshot(snapshot_id, seeds)?)
 }
 
 /// Body patterns locating the contract peers of every live symbol in `syms`.
@@ -1135,6 +1175,14 @@ impl CommitEngine {
             caller,
             classify,
             adapter,
+        )?;
+        crate::bloat_guard::check_tx_bloat_policy(
+            store,
+            tx,
+            head_snapshot_id,
+            derived,
+            policy,
+            adapter,
         )
     }
 
@@ -1437,8 +1485,7 @@ impl CommitEngine {
             &tx.base_snapshot_id,
             writes,
         )?);
-        seeds.extend(disk_drift_seeds(store, &tx.target_ref));
-        Ok(store.get_closure_snapshot(&tx.base_snapshot_id, &seeds)?)
+        load_slice_with_drift(store, adapter, tx, &tx.base_snapshot_id, &mut seeds)
     }
 
     fn local_advisory_base(
@@ -2193,8 +2240,8 @@ impl CommitEngine {
             .collect();
         let extra: Vec<&str> = caller_ctrs.iter().map(String::as_str).collect();
         let mut seeds = Self::tx_seed_containers(tx, &extra);
-        seeds.extend(disk_drift_seeds(store, &tx.target_ref));
-        let base_slice = store.get_closure_snapshot(&tx.base_snapshot_id, &seeds)?;
+        let base_slice =
+            load_slice_with_drift(store, adapter, tx, &tx.base_snapshot_id, &mut seeds)?;
 
         let tx = self
             .txs
@@ -2290,7 +2337,6 @@ impl CommitEngine {
         let live = Self::staged_live_members(store, tx, &container_id)?;
         let (names, wildcard) = import_line_names(&changed_lines);
         let mut seeds = Self::tx_seed_containers(tx, &[container_id.as_str()]);
-        seeds.extend(disk_drift_seeds(store, &tx.target_ref));
         // The closure follows only EXISTING edges and `dep_order`, so a target an added line
         // newly binds is not in it yet: seed it explicitly, or re-analysis cannot bind to it.
         seeds.extend(import_target_seeds(
@@ -2300,7 +2346,8 @@ impl CommitEngine {
             wildcard,
             live.values(),
         )?);
-        let base_slice = store.get_closure_snapshot(&tx.base_snapshot_id, &seeds)?;
+        let base_slice =
+            load_slice_with_drift(store, adapter, tx, &tx.base_snapshot_id, &mut seeds)?;
 
         let tx = self
             .txs
@@ -2508,8 +2555,7 @@ impl CommitEngine {
             &head_snap_id,
             tx.writes.values(),
         )?);
-        seeds.extend(disk_drift_seeds(store, &tx.target_ref));
-        let head_slice = store.get_closure_snapshot(&head_snap_id, &seeds)?;
+        let head_slice = load_slice_with_drift(store, adapter, &tx, &head_snap_id, &mut seeds)?;
 
         // Re-resolve every staged body against the NEW base (its bindings may have changed).
         let staged_writes = reanalyze_writes(
@@ -3529,18 +3575,9 @@ pub fn load_check_slice_delta(
         check_snap_id,
         tx.writes.values(),
     )?);
-    // Plus every container where `HEAD` differs from the on-disk checkout the adapter mirrors
-    // unprojected files from (`disk_drift_seeds`).
-    seed_ctrs.extend(disk_drift_seeds(store, &tx.target_ref));
-    let auxiliary = adapter.validation_auxiliary_files();
-    if !auxiliary.is_empty() {
-        for path in store.container_paths_in_snapshot(check_snap_id)? {
-            if crate::adapter::matches_validation_auxiliary_file(&path, &auxiliary) {
-                seed_ctrs.extend(store.find_container_by_path_in_snapshot(check_snap_id, &path)?);
-            }
-        }
-    }
-    let check_slice = store.get_closure_snapshot(check_snap_id, &seed_ctrs)?;
+    // Plus every container where `HEAD` differs from the on-disk checkout (`disk_drift_seeds`)
+    // and every declared auxiliary file; never silently drop unbounded drift (#137).
+    let check_slice = load_slice_with_drift(store, adapter, tx, check_snap_id, &mut seed_ctrs)?;
     let mut member_guarded: BTreeSet<ContainerId> = tx.order_touched.clone();
     member_guarded.extend(tx.container_writes.keys().cloned());
     Ok(DeltaCheckSlice {
@@ -4446,16 +4483,16 @@ impl<'a> DeferredStageGuard<'a> {
     }
 }
 
-impl std::ops::DerefMut for DeferredStageGuard<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.engine
-    }
-}
-
 impl std::ops::Deref for DeferredStageGuard<'_> {
     type Target = CommitEngine;
 
     fn deref(&self) -> &Self::Target {
+        self.engine
+    }
+}
+
+impl std::ops::DerefMut for DeferredStageGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
         self.engine
     }
 }

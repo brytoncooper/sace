@@ -2,6 +2,7 @@
 //! `packages.find.where`, Poetry `packages`, Hatch wheel `packages` and pytest `pythonpath`.
 
 use sace_adapter_config::ConfigAdapter;
+use sace_adapter_config::toml::{Value as TomlValue, parse_table};
 use sace_engine::LanguageAdapter;
 use sace_model::Snapshot;
 use std::collections::BTreeSet;
@@ -28,14 +29,13 @@ pub(crate) fn module_name(root: &SourceRoot, parts: &[String]) -> Option<String>
 
 /// Source roots the `pyproject.toml` at repo-relative `path` declares; invalid TOML declares none.
 pub(crate) fn parse(path: &str, contents: &str) -> Vec<SourceRoot> {
-    let Ok(project) = contents.parse::<toml::Table>() else {
+    let Ok(project) = parse_table(contents) else {
         return Vec::new();
     };
     let base = path.rsplit_once('/').map_or("", |(dir, _)| dir);
     let tool = project.get("tool");
     let mut declared: Vec<(&str, &str)> = Vec::new();
-    if let Some(dirs) = lookup(tool, &["setuptools", "package-dir"]).and_then(toml::Value::as_table)
-    {
+    if let Some(dirs) = lookup(tool, &["setuptools", "package-dir"]).and_then(TomlValue::as_table) {
         declared.extend(
             dirs.iter()
                 .filter_map(|(package, dir)| Some((dir.as_str()?, package.as_str()))),
@@ -44,13 +44,13 @@ pub(crate) fn parse(path: &str, contents: &str) -> Vec<SourceRoot> {
     declared.extend(
         strings(lookup(tool, &["setuptools", "packages", "find", "where"])).map(|dir| (dir, "")),
     );
-    if let Some(packages) = lookup(tool, &["poetry", "packages"]).and_then(toml::Value::as_array) {
+    if let Some(packages) = lookup(tool, &["poetry", "packages"]).and_then(TomlValue::as_array) {
         declared.extend(
             packages
                 .iter()
                 .filter(|package| package.get("include").is_some())
                 .map(|package| {
-                    let from = package.get("from").and_then(toml::Value::as_str);
+                    let from = package.get("from").and_then(TomlValue::as_str);
                     (from.unwrap_or("."), "")
                 }),
         );
@@ -86,20 +86,20 @@ pub(crate) fn parse(path: &str, contents: &str) -> Vec<SourceRoot> {
 }
 
 /// The TOML value at `keys` below `value`.
-fn lookup<'a>(value: Option<&'a toml::Value>, keys: &[&str]) -> Option<&'a toml::Value> {
-    keys.iter().try_fold(value?, |value, key| value.get(*key))
+fn lookup<'a>(value: Option<&'a TomlValue>, keys: &[&str]) -> Option<&'a TomlValue> {
+    keys.iter().try_fold(value?, |value, key| value.get(key))
 }
 
 /// The string entries of a TOML array, or the whitespace-separated words of a string (pytest
 /// also accepts the ini-style `pythonpath = "src lib"`).
-fn strings(value: Option<&toml::Value>) -> impl Iterator<Item = &str> {
+fn strings(value: Option<&TomlValue>) -> impl Iterator<Item = &str> {
     let (list, words) = match value {
-        Some(toml::Value::Array(items)) => (items.as_slice(), ""),
-        Some(toml::Value::String(text)) => (&[][..], text.as_str()),
+        Some(TomlValue::Array(items)) => (items.as_slice(), ""),
+        Some(TomlValue::String(text)) => (&[][..], text.as_str()),
         _ => (&[][..], ""),
     };
     list.iter()
-        .filter_map(toml::Value::as_str)
+        .filter_map(TomlValue::as_str)
         .chain(words.split_whitespace())
 }
 

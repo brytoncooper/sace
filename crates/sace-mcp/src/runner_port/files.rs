@@ -91,15 +91,9 @@ impl FileRunner for Bun {
     }
 }
 
-/// Jest configuration keys that redefine which files are tests.
-const JEST_DISCOVERY: &[&str] = &[
-    "testMatch",
-    "testRegex",
-    "projects",
-    "rootDir",
-    "roots",
-    "preset",
-];
+/// Jest configuration keys that redefine which files are tests (#222 M3: standard `preset` /
+/// `rootDir` settings keep Jest's default `*.test.*` / `*.spec.*` discovery).
+const JEST_DISCOVERY: &[&str] = &["testMatch", "testRegex", "projects", "roots"];
 
 file_runner!(Jest, "jest", programs: &["jest"], action: &[],
     fn global_input(&self, _path: &str, file: &str) -> bool {
@@ -154,8 +148,9 @@ file_runner!(Playwright, "playwright", programs: &["playwright"], action: &["tes
     fn global_input(&self, _path: &str, file: &str) -> bool {
         file.starts_with("playwright.config.") || file.starts_with("playwright.setup.")
     },
-    fn changes_discovery(&self, entry: &str, _path: &Path) -> bool {
+    fn changes_discovery(&self, entry: &str, path: &Path) -> bool {
         entry.starts_with("playwright.config.")
+            && file_changes_discovery(path, PLAYWRIGHT_DISCOVERY)
     },
     fn detect(&self, root: &Path) -> Vec<ResolvedSuite> {
         super::discover::playwright(root)
@@ -237,3 +232,6 @@ fn file_selection<R: FileRunner>(
         how: "test file(s)".into(),
     }))
 }
+
+/// Playwright configuration keys that redefine which filename patterns match tests (#222 M3).
+const PLAYWRIGHT_DISCOVERY: &[&str] = &["testMatch", "testIgnore"];

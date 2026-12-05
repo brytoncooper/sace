@@ -610,7 +610,8 @@ fn same_physical_file(left: &Path, right: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
-        let (Ok(left), Ok(right)) = (left.canonicalize(), right.canonicalize()) else {
+        let (Ok(left), Ok(right)) = (crate::canonical_plain(left), crate::canonical_plain(right))
+        else {
             return false;
         };
         left == right
@@ -916,8 +917,8 @@ mod tests {
         outside.write("secret.txt", b"secret");
         let dir = Dir::new("symlink");
         dir.write("real.txt", b"real");
-        std::os::unix::fs::symlink(outside.0.join("secret.txt"), dir.0.join("leak.txt")).unwrap();
-        std::os::unix::fs::symlink(&outside.0, dir.0.join("linked")).unwrap();
+        crate::link_any(&outside.0.join("secret.txt"), &dir.0.join("leak.txt")).unwrap();
+        crate::link_any(&outside.0, &dir.0.join("linked")).unwrap();
         for git in [false, true] {
             if git {
                 dir.git(&["init", "-q"]);

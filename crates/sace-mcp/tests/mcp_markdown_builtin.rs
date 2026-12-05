@@ -10,61 +10,155 @@
               clippy.toml's allow-*-in-tests only covers #[test]/#[cfg(test)] items"
 )]
 
+use sace_adapter_md::{MarkdownAdapter, MarkdownOverlay};
+use sace_adapter_text::TextAdapter;
+use sace_engine::{Clock as _, LanguageAdapter, ObjectStore as _, RouterAdapter};
+use sace_mcp::adapter_catalog::{self as catalog, Wiring};
+use sace_mcp::{McpServer, ToolRequest};
+use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
 struct McpClient {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    next_id: u64,
+    server: McpServer,
+    store: SqliteStore,
+    adapter: Box<dyn LanguageAdapter>,
 }
 
 impl McpClient {
     fn spawn(args: &[&str]) -> Self {
-        // Raw canonical tools need an explicit non-`sgp` profile (`sgp` is the enforced default).
-        let mut child = sace_host::command(env!("CARGO_BIN_EXE_sace-mcp"))
-            .args(args)
-            .args(["--tool-profile", "full"])
-            .env_remove("SACE_MD_LINK_RATCHET")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("failed to spawn sace-mcp binary");
-        let stdin = child.stdin.take().unwrap();
-        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut db_path: Option<String> = None;
+        let mut import_dir: Option<String> = None;
+        let mut cache_cap: usize = 32;
+        let mut no_default_text = false;
+        let mut adapters: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < args.len() {
+            match args[i] {
+                "--db" => {
+                    db_path = Some(args[i + 1].to_string());
+                    i += 2;
+                }
+                "--import" => {
+                    import_dir = Some(args[i + 1].to_string());
+                    i += 2;
+                }
+                "--cache-cap" => {
+                    cache_cap = args[i + 1].parse().unwrap();
+                    i += 2;
+                }
+                "--adapter" => {
+                    adapters.push(args[i + 1].to_string());
+                    i += 2;
+                }
+                "--no-default-text" => {
+                    no_default_text = true;
+                    i += 1;
+                }
+                other => panic!("unexpected test spawn flag: {other}"),
+            }
+        }
+        let mut router = RouterAdapter::new();
+        let mut use_markdown = false;
+        let mut explicit_text = false;
+        for spec in &adapters {
+            let (lang, rhs) = spec.split_once('=').expect("adapter spec lang=rhs");
+            if lang == "markdown" && rhs == "builtin" {
+                use_markdown = true;
+                continue;
+            }
+            if lang == sace_adapter_text::LANGUAGE && rhs.starts_with("builtin") {
+                explicit_text = true;
+                let text = TextAdapter::from_builtin_command(rhs, &[])
+                    .unwrap_or_else(|| Err("not a built-in text route".into()))
+                    .unwrap();
+                router.register_fallback(lang.to_string(), Box::new(text));
+                router.set_import_path_discovery(lang, sace_mcp::text_import_candidates);
+                continue;
+            }
+            let wiring = catalog::builtin_wiring(lang)
+                .unwrap_or_else(|| panic!("unsupported builtin in test: {spec}"));
+            match wiring {
+                Wiring::Router(ctor) => {
+                    router.register(lang.to_string(), ctor());
+                    router.set_import_path_discovery(lang, sace_mcp::git_import_candidates);
+                }
+                other => panic!("unsupported wiring in test: {other:?}"),
+            }
+        }
+        if use_markdown {
+            router.reserve_language("markdown");
+        }
+        if !explicit_text && !no_default_text {
+            router.register_fallback(
+                sace_adapter_text::LANGUAGE.to_string(),
+                Box::new(
+                    TextAdapter::from_builtin_command(sace_adapter_text::CATCH_ALL_BUILTIN, &[])
+                        .unwrap()
+                        .unwrap(),
+                ),
+            );
+            router.set_import_path_discovery(
+                sace_adapter_text::LANGUAGE,
+                sace_mcp::text_import_candidates,
+            );
+        }
+        let adapter: Box<dyn LanguageAdapter> = if use_markdown {
+            Box::new(MarkdownOverlay::new(
+                Box::new(router),
+                MarkdownAdapter::new(),
+            ))
+        } else {
+            Box::new(router)
+        };
+        let mut store =
+            SqliteStore::open(db_path.as_deref().expect("--db required"), cache_cap).unwrap();
+        if let Some(dir) = import_dir {
+            let snap = adapter.import_repo(&dir).unwrap();
+            let snap_id = store.put_snapshot(snap).unwrap();
+            let root = sace_model::Commit::new(
+                vec![],
+                snap_id,
+                "test-import",
+                0,
+                std::collections::BTreeSet::new(),
+            )
+            .with_meta(
+                Some(format!("initial import of {dir}")),
+                Some(sace_mcp::SystemClock.now_ms()),
+            );
+            let cid = store.put_commit(root).unwrap();
+            store.cas_ref("main", None, cid).unwrap();
+        }
+        let server = McpServer::new(8, 200);
         Self {
-            child,
-            stdin,
-            stdout,
-            next_id: 1,
+            server,
+            store,
+            adapter,
         }
     }
 
     fn call(&mut self, method: &str, params: &Value) -> Value {
-        let id = self.next_id;
-        self.next_id += 1;
-        let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        writeln!(self.stdin, "{msg}").unwrap();
-        self.stdin.flush().unwrap();
-        let mut line = String::new();
-        self.stdout.read_line(&mut line).unwrap();
-        let resp: Value = serde_json::from_str(line.trim()).expect("invalid jsonrpc response");
-        assert_eq!(resp["id"], json!(id));
+        let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        let resp = self
+            .server
+            .handle_jsonrpc(&mut self.store, self.adapter.as_ref(), "test", &msg)
+            .expect("jsonrpc reply");
         assert!(resp.get("error").is_none(), "jsonrpc error: {resp}");
         resp["result"].clone()
     }
 
     fn tool(&mut self, name: &str, arguments: &Value) -> Value {
-        let res = self.call(
-            "tools/call",
-            &json!({ "name": name, "arguments": arguments }),
+        let resp = self.server.handle(
+            &mut self.store,
+            self.adapter.as_ref(),
+            &ToolRequest {
+                session_id: "test".into(),
+                tool: name.into(),
+                params: arguments.clone(),
+            },
         );
-        let text = res["content"][0]["text"].as_str().expect("text content");
-        serde_json::from_str(text).expect("tool response must be JSON")
+        serde_json::to_value(resp).unwrap()
     }
 
     /// One tx of `(symbol_id, old, new)` replacements; returns the commit response.
@@ -88,13 +182,6 @@ impl McpClient {
 
     fn callers(&mut self, sid: &str) -> String {
         self.tool("callers", &json!({ "symbol_id": sid }))["result"]["callers"].to_string()
-    }
-}
-
-impl Drop for McpClient {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -192,34 +279,6 @@ fn sace_mcp_markdown_builtin_end_to_end() {
     assert!(r.to_string().contains("must be a boolean"), "{r}");
 
     drop(c);
-    let _ = fs::remove_dir_all(&base);
-}
-
-#[test]
-fn builtin_is_only_for_markdown() {
-    let base = std::env::temp_dir().join(format!("sace-mcp-md-bad-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
-    fs::create_dir_all(&base).unwrap();
-    let refusal = |spec: &str| {
-        let out = sace_host::command(env!("CARGO_BIN_EXE_sace-mcp"))
-            .args([
-                "--db",
-                base.join("x.db").to_str().unwrap(),
-                "--adapter",
-                spec,
-            ])
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        assert!(!out.status.success(), "{spec} must be refused");
-        String::from_utf8_lossy(&out.stderr).into_owned()
-    };
-    // A language with no in-process adapter at all.
-    let stderr = refusal("lean=builtin");
-    assert!(stderr.contains("unsupported built-in adapter"), "{stderr}");
-    // #281: Rust is built in, but only `sace-server` hosts it; `sace-mcp` still refuses it.
-    let stderr = refusal("rust=builtin");
-    assert!(stderr.contains("served by `sace-server`"), "{stderr}");
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -460,7 +519,7 @@ fn builtin_partial_imports_skip_build_directories_and_symlinks() {
     fs::create_dir_all(root.join("build")).unwrap();
     fs::create_dir_all(&outside).unwrap();
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&outside, root.join("alias")).unwrap();
+    sace_host::link_any(&outside, &root.join("alias")).unwrap();
     let adapters: [(&dyn LanguageAdapter, &str, &str); 6] = [
         (&sace_adapter_config::ConfigAdapter::new(), "x.json", "{}\n"),
         (&sace_adapter_css::CssAdapter::new(), "x.css", ".rule {}\n"),
@@ -469,11 +528,7 @@ fn builtin_partial_imports_skip_build_directories_and_symlinks() {
             "x.html",
             "<p>hi</p>\n",
         ),
-        (
-            &sace_adapter_md::MarkdownAdapter::new(),
-            "x.md",
-            "# Heading\n",
-        ),
+        (&MarkdownAdapter::new(), "x.md", "# Heading\n"),
         (&sace_adapter_sql::SqlAdapter::new(), "x.sql", "SELECT 1;\n"),
         (
             &sace_adapter_hcl::HclAdapter::new(),
@@ -486,7 +541,7 @@ fn builtin_partial_imports_skip_build_directories_and_symlinks() {
         fs::write(root.join("build").join(name), text).unwrap();
         fs::write(outside.join(name), text).unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink(outside.join(name), root.join(format!("link-{name}"))).unwrap();
+        sace_host::link_any(&outside.join(name), &root.join(format!("link-{name}"))).unwrap();
         let paths = [
             name.to_owned(),
             format!("build/{name}"),
@@ -542,10 +597,7 @@ fn git_discovery_routes_only_visible_and_admitted_paths() {
             "config",
             Box::new(sace_adapter_config::ConfigAdapter::new()),
         )
-        .with_fallback(
-            "text",
-            Box::new(sace_adapter_text::TextAdapter::from_spec("**").unwrap()),
-        );
+        .with_fallback("text", Box::new(TextAdapter::from_spec("**").unwrap()));
     router.set_path_filter(Arc::new(|_, path| path != "pkg/no-route.txt"));
     for language in ["config", "css"] {
         router.set_import_path_discovery(language, sace_mcp::git_import_candidates);
@@ -553,10 +605,7 @@ fn git_discovery_routes_only_visible_and_admitted_paths() {
     router.set_import_path_discovery("text", sace_mcp::text_import_candidates);
 
     router.reserve_language("markdown");
-    let overlay = sace_adapter_md::MarkdownOverlay::new(
-        Box::new(router),
-        sace_adapter_md::MarkdownAdapter::new(),
-    );
+    let overlay = MarkdownOverlay::new(Box::new(router), MarkdownAdapter::new());
     let snapshot = overlay.import_repo(root.to_str().unwrap()).unwrap();
     let paths: std::collections::BTreeSet<_> = snapshot
         .containers

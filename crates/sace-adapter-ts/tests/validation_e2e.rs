@@ -296,7 +296,11 @@ mod parity {
             .set_len(8 * 1024 * 1024 + 1)
             .unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink("source.ts", fixture.0.join("alias.ts")).unwrap();
+        sace_host::link_any(
+            std::path::Path::new("source.ts"),
+            &fixture.0.join("alias.ts"),
+        )
+        .unwrap();
 
         let adapter = TsAdapter::default();
         let root = fixture.0.to_str().unwrap();
@@ -515,9 +519,9 @@ mod parity {
         ] {
             fs::write(path, text).unwrap();
         }
-        std::os::unix::fs::symlink(
-            "../../../../node_modules/.bun/react@19.2.5/node_modules/react",
-            package.join("node_modules/react"),
+        sace_host::link_any(
+            std::path::Path::new("../../../../node_modules/.bun/react@19.2.5/node_modules/react"),
+            &package.join("node_modules/react"),
         )
         .unwrap();
         "frontend/libs/pm/feature-workspaces/src/AutomationEditor.tsx"

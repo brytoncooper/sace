@@ -22,7 +22,7 @@
 
 use sace_engine::{Clock, SimClock};
 use sace_server::auth::{Role, TokenStore};
-use sace_server::in_process::{InProcessMcp, McpReply};
+use sace_server::in_process::{InProcessSgp, SgpReply};
 use sace_server::metrics::ServerMetrics;
 use sace_server::registry::{RegistryConfig, RepoRegistry};
 use sace_server::{AppState, ServerConfig, build_router};
@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const REPO: &str = "dtr";
 const FILES: [&str; 3] = ["a.txt", "b.txt", "c.txt"];
@@ -45,7 +46,7 @@ const STEPS: usize = 80;
 
 /// One running "server process": the in-process HTTP driver over a freshly opened registry.
 struct Server {
-    mcp: InProcessMcp,
+    sgp: InProcessSgp,
     state: AppState,
 }
 
@@ -60,8 +61,6 @@ fn boot(data: &Path, clock: &Arc<SimClock>, tokens: &Arc<TokenStore>) -> Server 
         ServerConfig {
             data_dir: data.to_path_buf(),
             rate_limit_per_sec: 0,
-            // Raw canonical tools: opt out of the enforced default `sgp` profile.
-            tool_profile: sace_mcp::ToolProfile::Core,
             ..ServerConfig::default()
         },
         Arc::clone(tokens),
@@ -70,8 +69,8 @@ fn boot(data: &Path, clock: &Arc<SimClock>, tokens: &Arc<TokenStore>) -> Server 
     )
     .with_session_key_dir(data)
     .unwrap();
-    let mcp = InProcessMcp::new(build_router(state.clone())).unwrap();
-    Server { mcp, state }
+    let sgp = InProcessSgp::new(build_router(state.clone())).unwrap();
+    Server { sgp, state }
 }
 
 /// Write the fixture repo and import it once (its own short-lived registry).
@@ -100,43 +99,94 @@ struct Client {
     session: String,
 }
 
-fn rpc(srv: &Server, c: &Client, key: Option<&str>, method: &str, params: Value) -> McpReply {
-    let mut body = json!({ "jsonrpc": "2.0", "id": 1, "method": method });
-    body["params"] = params;
-    srv.mcp
-        .post(REPO, &c.token, Some(&c.session), key, &body)
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "test helper accepts inline json!(...) values"
+)]
+fn call(srv: &Server, c: &Client, key: Option<&str>, tool: &str, args: Value) -> SgpReply {
+    let tx_id = args.get("tx_id").and_then(Value::as_u64);
+    let pipeline = match tool {
+        "head" => json!({ "steps": [{ "op": "head" }] }),
+        "read_container" => {
+            let mut step = json!({
+                "op": "read",
+                "targets": [args["path"]],
+                "scope": "file",
+            });
+            if args.get("bodies").and_then(Value::as_bool).unwrap_or(false) {
+                step["bodies"] = json!(true);
+            }
+            if let Some(tx) = tx_id {
+                json!({
+                    "tx": { "tx_id": tx, "keep_tx_on_error": true },
+                    "steps": [step],
+                })
+            } else {
+                json!({ "steps": [step] })
+            }
+        }
+        "begin_tx" => {
+            let mut tx = json!({
+                "ref": args.get("ref").and_then(Value::as_str).unwrap_or("main"),
+                "keep_tx_on_error": true,
+            });
+            if let Some(ms) = args.get("lease_ms").and_then(Value::as_u64) {
+                tx["lease_ms"] = json!(ms);
+            }
+            json!({
+                "tx": tx,
+                "steps": [{ "op": "preview" }],
+            })
+        }
+        "write_symbol" => json!({
+            "tx": { "tx_id": tx_id.unwrap(), "keep_tx_on_error": true },
+            "steps": [{
+                "op": "edit",
+                "target": args["symbol_id"],
+                "body": args["body"],
+            }],
+        }),
+        "preview_tx" => json!({
+            "tx": { "tx_id": tx_id.unwrap(), "keep_tx_on_error": true },
+            "steps": [{ "op": "preview" }],
+        }),
+        "commit" => json!({
+            "tx": { "tx_id": tx_id.unwrap(), "keep_tx_on_error": true, "auto_rebase": false },
+            "steps": [{ "op": "commit", "message": args["message"] }],
+        }),
+        "abort" => json!({
+            "tx": { "tx_id": tx_id.unwrap() },
+            "steps": [{ "op": "abort" }],
+        }),
+        "rebase_tx" => json!({
+            "tx": { "tx_id": tx_id.unwrap(), "keep_tx_on_error": true },
+            "steps": [{ "op": "rebase" }],
+        }),
+        other => panic!("unexpected dst tool: {other} ({args})"),
+    };
+    srv.sgp
+        .post(REPO, &c.token, Some(&c.session), key, &pipeline)
         .unwrap()
 }
 
-fn call(srv: &Server, c: &Client, key: Option<&str>, tool: &str, args: Value) -> McpReply {
-    let mut params = json!({ "name": tool });
-    params["arguments"] = args;
-    rpc(srv, c, key, "tools/call", params)
-}
-
-fn initialize(srv: &Server, token: &str) -> Client {
-    let body = json!({
-        "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": { "protocolVersion": "2025-03-26", "capabilities": {},
-                    "clientInfo": { "name": "dst", "version": "1" } },
-    });
-    let reply = srv.mcp.post(REPO, token, None, None, &body).unwrap();
-    assert_eq!(reply.status, 200, "initialize: {}", reply.body);
+fn initialize(_srv: &Server, token: &str) -> Client {
+    static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
     Client {
         token: token.to_string(),
-        session: reply
-            .session_id
-            .expect("initialize mints an Mcp-Session-Id"),
+        session: format!("dst-sess-{}", NEXT_SESSION.fetch_add(1, Ordering::Relaxed)),
     }
 }
 
-fn result_of(reply: &McpReply, what: &str) -> Value {
+fn result_of(reply: &SgpReply, what: &str) -> Value {
     assert_eq!(reply.status, 200, "{what}: {}", reply.body);
-    let tool = reply
-        .tool()
-        .unwrap_or_else(|| panic!("{what}: not a tool reply: {}", reply.body));
-    assert_eq!(tool["ok"], json!(true), "{what}: {tool}");
-    tool["result"].clone()
+    assert_eq!(reply.body["ok"], json!(true), "{what}: {}", reply.body);
+    if what == "begin_tx" {
+        return json!({ "tx_id": reply.tx_id().expect("begin_tx tx_id") });
+    }
+    reply
+        .step(0)
+        .cloned()
+        .unwrap_or_else(|| reply.body["result"].clone())
 }
 
 /// The (only) symbol of text container `path`.
@@ -145,7 +195,7 @@ fn symbol_of(srv: &Server, c: &Client, path: &str) -> String {
         &call(srv, c, None, "read_container", json!({ "path": path })),
         "read_container",
     );
-    result["outline"]
+    result["containers"][0]["outline"]
         .as_array()
         .and_then(|outline| outline.iter().find_map(|m| m["symbol_id"].as_str()))
         .unwrap_or_else(|| panic!("no symbol in {path}: {result}"))
@@ -162,7 +212,7 @@ fn file_text(srv: &Server, c: &Client, tx: Option<u64>, path: &str) -> String {
         &call(srv, c, None, "read_container", args),
         "read_container",
     );
-    result["files"][path]
+    result["containers"][0]["files"][path]
         .as_str()
         .unwrap_or_else(|| panic!("no file {path}: {result}"))
         .to_string()
@@ -498,8 +548,8 @@ fn run_trace(seed: u64) -> Coverage {
                     continue;
                 }
                 assert_eq!(reply.status, 200, "{ctx}: commit: {}", reply.body);
-                if reply.tool_ok() {
-                    let commit_id = reply.tool().unwrap()["result"]["commit_id"]
+                if reply.ok() {
+                    let commit_id = reply.step(0).unwrap()["commit_id"]
                         .as_str()
                         .unwrap()
                         .to_string();
@@ -622,7 +672,7 @@ fn begin(srv: &Server, c: &Client, lease_ms: u64) -> u64 {
 }
 
 /// Stage `body` as symbol `sym` in `tx` (the detached staging path).
-fn stage(srv: &Server, c: &Client, tx: u64, sym: &str, body: &str) -> McpReply {
+fn stage(srv: &Server, c: &Client, tx: u64, sym: &str, body: &str) -> SgpReply {
     call(
         srv,
         c,
@@ -846,7 +896,7 @@ fn durable_tx_restart_refused_commit_reopens_the_row_and_later_stages_persist() 
     let head_before = head(&srv, &a);
     let refused = call(&srv, &a, None, "commit", commit_args(loser));
     assert!(
-        !refused.tool_ok(),
+        !refused.ok(),
         "a same-symbol conflict must be refused: {}",
         refused.body
     );

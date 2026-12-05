@@ -1267,11 +1267,74 @@ fn sync_uses_registration_line_endings_for_detached_commits() {
 
 #[test]
 fn full_projection_keeps_the_base_checkout_line_endings() {
+    struct WholeProjectionWholeFile(WholeFileAdapter);
+    impl LanguageAdapter for WholeProjectionWholeFile {
+        fn language(&self) -> &str {
+            self.0.language()
+        }
+        fn soundness_mode(&self) -> SoundnessMode {
+            self.0.soundness_mode()
+        }
+        fn compute_derived_writes(
+            &self,
+            s: &Snapshot,
+            w: &BTreeMap<SymbolId, SymbolVersion>,
+        ) -> BTreeMap<SymbolId, SymbolVersion> {
+            self.0.compute_derived_writes(s, w)
+        }
+        fn classify_compat(&self, old: &Contract, new: &Contract) -> CompatClass {
+            self.0.classify_compat(old, new)
+        }
+        fn impacted(&self, s: &Snapshot, t: &SymbolId) -> BTreeSet<SymbolId> {
+            self.0.impacted(s, t)
+        }
+        fn validate_scoped(
+            &self,
+            s: &Snapshot,
+            c: &BTreeSet<SymbolId>,
+        ) -> Result<(), Vec<Diagnostic>> {
+            self.0.validate_scoped(s, c)
+        }
+        fn project_container(
+            &self,
+            s: &Snapshot,
+            c: &ContainerId,
+        ) -> Result<ProjectedContainer, String> {
+            self.0.project_container(s, c)
+        }
+        fn splice_policy(&self, _language: &str) -> sace_engine::SplicePolicy {
+            sace_engine::SplicePolicy::WholeProjection
+        }
+    }
+
+    // #307: a drifted base snapshot must fail closed on splice miss instead of silently
+    // overwriting the existing file via full projection.
     let checkout = Checkout::new("projection-eol");
     let target = WholeFileAdapter::build(&[("a.txt".into(), "changed\r\nlast\r\n".into())]);
-    let base = WholeFileAdapter::build(&[("a.txt".into(), "different snapshot\r\n".into())]);
+    let drifted_base =
+        WholeFileAdapter::build(&[("a.txt".into(), "different snapshot\r\n".into())]);
+    let err = export_surgical(
+        &checkout.adapter,
+        &drifted_base,
+        &target,
+        &checkout.repo,
+        &checkout.repo,
+    )
+    .expect_err("drifted base must fail closed instead of clobbering a.txt");
+    assert!(err.to_string().contains("a.txt"), "{err}");
+    assert_eq!(checkout.read("a.txt"), A_BASE);
 
-    let report = checkout.export_from(&base, &target);
+    // Non-drifted WholeProjection adapter preserves checkout line endings (LF on disk vs CRLF
+    // in projected snapshot) cleanly.
+    let crlf_base = WholeFileAdapter::build(&[("a.txt".into(), A_BASE.replace('\n', "\r\n"))]);
+    let report = export_surgical(
+        &WholeProjectionWholeFile(WholeFileAdapter),
+        &crlf_base,
+        &target,
+        &checkout.repo,
+        &checkout.repo,
+    )
+    .expect("matching WholeProjection preserves checkout line endings");
     assert_eq!(report.full_projection, ["a.txt"]);
     assert_eq!(checkout.read("a.txt"), "changed\nlast\n");
 }
@@ -1344,7 +1407,7 @@ fn surgical_export_refuses_symlinks_in_the_destination() {
     fs::write(&outside, A_BASE).unwrap();
     let link = checkout.repo.join("a.txt");
     fs::remove_file(&link).unwrap();
-    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    sace_host::link_any(&outside, &link).unwrap();
     let mut target = checkout.base.clone();
     let changed = target.symbols.get_mut("sym_wf_a_txt").unwrap();
     changed.body = "changed\n".into();
@@ -2137,4 +2200,255 @@ fn pull_resumes_from_the_cursor_a_sync_published_with_its_commit() {
             .unwrap()
             .contains("transient.txt")
     );
+}
+
+/// #307 / Postmortem #15: stale hidden `refs/sace/remotes/<remote>/<branch>` must never
+/// shadow a descendant `refs/remotes/<remote>/<branch>`, `refs/heads/<branch>`, or `HEAD`.
+#[test]
+fn import_merge_base_does_not_let_stale_sace_remote_shadow_head() {
+    use sace_git::pr::{GitTarget, import_merge_base};
+
+    let co = Checkout::new("stale-sace-remote");
+    git(&co.repo, &["branch", "-M", "main"]);
+    let c1 = git(&co.repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    // Commit two newer PRs onto main.
+    write_files(&co.repo, &[("a.txt", "pr 1\n")]);
+    git(&co.repo, &["add", "-A"]);
+    git(&co.repo, &["commit", "-qm", "pr 1"]);
+    write_files(&co.repo, &[("a.txt", "pr 2\n")]);
+    git(&co.repo, &["add", "-A"]);
+    git(&co.repo, &["commit", "-qm", "pr 2"]);
+    let c3 = git(&co.repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    assert_ne!(c1, c3);
+
+    // Plant stale hidden ref from an older server run at c1.
+    git(
+        &co.repo,
+        &["update-ref", "refs/sace/remotes/origin/main", &c1],
+    );
+    // Case 1: refs/remotes/origin/main is at c3 (descendant of c1).
+    git(&co.repo, &["update-ref", "refs/remotes/origin/main", &c3]);
+    let target = GitTarget::default();
+    assert_eq!(
+        import_merge_base(&co.repo, &target, &c3).as_deref(),
+        Some(c3.as_str())
+    );
+
+    // Case 2: refs/remotes/origin/main is absent, only stale refs/sace/remotes/origin/main + main/HEAD.
+    git(&co.repo, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    assert_eq!(
+        import_merge_base(&co.repo, &target, &c3).as_deref(),
+        Some(c3.as_str())
+    );
+
+    // Case 3: refs/sace/remotes/origin/main IS newer than refs/remotes/origin/main -> newer wins.
+    git(&co.repo, &["update-ref", "refs/remotes/origin/main", &c1]);
+    git(
+        &co.repo,
+        &["update-ref", "refs/sace/remotes/origin/main", &c3],
+    );
+    assert_eq!(
+        import_merge_base(&co.repo, &target, &c3).as_deref(),
+        Some(c3.as_str())
+    );
+}
+
+/// #307: verified surgical export refuses drifted HEAD and multi-file splice misses with
+/// zero files written, while base-anchored branch export lands cleanly without touching disk.
+#[test]
+fn fail_closed_surgical_export_refuses_drift_and_anchored_branch_succeeds() {
+    use sace_git::{export_branch_anchored, export_surgical_verified};
+
+    let mut co = Checkout::new("fail-closed-307");
+    let base_sha = git(&co.repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    // SACE edits two files relative to base: a.txt (clean) and d.txt (will conflict on disk).
+    let target = co.sace_commit(&tree(
+        &[("a.txt", "sace edit a\n"), ("d.txt", "sace edit d\n")],
+        &[],
+    ));
+
+    // 1. Advance HEAD with a newer Git commit on d.txt.
+    write_files(&co.repo, &[("d.txt", "newer git commit on d\n")]);
+    git(&co.repo, &["add", "-A"]);
+    git(&co.repo, &["commit", "-qm", "newer upstream commit"]);
+    let newer_sha = git(&co.repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    assert_ne!(base_sha, newer_sha);
+
+    // 1a. Base-SHA check refuses with ZERO files written (a.txt untouched, d.txt untouched).
+    let err = export_surgical_verified(
+        &co.adapter,
+        &co.base,
+        &target,
+        &co.repo,
+        &co.repo,
+        None,
+        std::slice::from_ref(&base_sha),
+        "origin-main",
+    )
+    .expect_err("drifted HEAD must be refused");
+    assert!(err.to_string().contains(&newer_sha), "{err}");
+    assert!(err.to_string().contains(&base_sha), "{err}");
+    assert_eq!(co.read("a.txt"), A_BASE, "a.txt must not be written");
+    assert_eq!(
+        co.read("d.txt"),
+        "newer git commit on d\n",
+        "d.txt must not be clobbered"
+    );
+
+    // 1b. Even without base-SHA check, multi-file splice miss on d.txt fails closed atomically
+    // with ZERO files written (a.txt must NOT have been written before d.txt failed!).
+    let err = export_surgical(&co.adapter, &co.base, &target, &co.repo, &co.repo)
+        .expect_err("splice miss on d.txt must fail closed");
+    assert!(err.to_string().contains("d.txt"), "{err}");
+    assert_eq!(
+        co.read("a.txt"),
+        A_BASE,
+        "a.txt must not be written when d.txt misses splice"
+    );
+    assert_eq!(
+        co.read("d.txt"),
+        "newer git commit on d\n",
+        "d.txt must not be clobbered"
+    );
+
+    // 2. Base-anchored branch export lands cleanly anchored to base_sha without mutating the
+    // drifted working directory at all!
+    let anchored = export_branch_anchored(
+        &co.adapter,
+        &co.base,
+        &target,
+        &co.repo,
+        &base_sha,
+        "sace/anchored-307",
+        "SACE anchored export",
+        None,
+    )
+    .expect("anchored branch export should succeed against base_sha");
+    assert_eq!(anchored.branch, "sace/anchored-307");
+    assert_eq!(anchored.base_git_sha, base_sha);
+    assert_eq!(
+        git(&co.repo, &["rev-parse", "sace/anchored-307^"]).trim(),
+        base_sha
+    );
+    assert_eq!(
+        git(&co.repo, &["show", "sace/anchored-307:a.txt"]),
+        "sace edit a\n"
+    );
+    assert_eq!(
+        git(&co.repo, &["show", "sace/anchored-307:d.txt"]),
+        "sace edit d\n"
+    );
+    // Caller's drifted working directory stays completely untouched.
+    assert_eq!(git(&co.repo, &["rev-parse", "HEAD"]).trim(), newer_sha);
+    assert_eq!(co.read("a.txt"), A_BASE);
+    assert_eq!(co.read("d.txt"), "newer git commit on d\n");
+}
+
+/// #307 (2b): surgical export must refuse BOTH pure container delete AND container rename when
+/// the file being removed has uncommitted human edits on disk, returning `GitBridgeError::Invalid`
+/// with zero files modified, created, or deleted; once clean on disk, both succeed.
+#[test]
+fn fail_closed_surgical_export_refuses_delete_and_rename_of_human_edited_file() {
+    use sace_git::{GitBridgeError, export_surgical_verified};
+
+    let mut co = Checkout::new("fail-closed-remove-307");
+    let base_sha = git(&co.repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    let d_cid = co
+        .base
+        .containers
+        .iter()
+        .find(|(_, c)| c.path_meta == "d.txt")
+        .map(|(cid, _)| cid.clone())
+        .expect("d.txt container must exist in base");
+
+    // Target 1: SACE cleanly edits `a.txt` AND deletes `d.txt`.
+    let target_delete = co.sace_commit(&tree(&[("a.txt", "sace edit a\n")], &["d.txt"]));
+
+    // Target 2: SACE cleanly edits `a.txt` AND renames `d.txt` -> `d_renamed.txt` (same cid).
+    let mut target_rename = co.sace_commit(&tree(&[("a.txt", "sace edit a\n")], &[]));
+    let d_ctr = target_rename
+        .containers
+        .get_mut(&d_cid)
+        .expect("d.txt container must exist");
+    d_ctr.path_meta = "d_renamed.txt".to_owned();
+    d_ctr.rehash();
+    target_rename.compute_id();
+
+    // Uncommitted human edit to `d.txt` while HEAD == base_sha.
+    let human_d = "human uncommitted edit 999\n";
+    write_files(&co.repo, &[("d.txt", human_d)]);
+
+    // 1. Pure delete must fail closed with GitBridgeError::Invalid and zero files touched.
+    let err = export_surgical_verified(
+        &co.adapter,
+        &co.base,
+        &target_delete,
+        &co.repo,
+        &co.repo,
+        None,
+        std::slice::from_ref(&base_sha),
+        "origin-main",
+    )
+    .expect_err("deleting a human-edited file must fail closed");
+    assert!(
+        matches!(err, GitBridgeError::Invalid(_)),
+        "expected GitBridgeError::Invalid, got {err:?}"
+    );
+    assert!(err.to_string().contains("d.txt"), "{err}");
+    assert_eq!(co.read("a.txt"), A_BASE, "a.txt must stay untouched");
+    assert_eq!(
+        co.read("d.txt"),
+        human_d,
+        "human-edited d.txt must not be deleted"
+    );
+
+    // 2. Rename-removal must ALSO fail closed with GitBridgeError::Invalid and zero files touched.
+    let err = export_surgical_verified(
+        &co.adapter,
+        &co.base,
+        &target_rename,
+        &co.repo,
+        &co.repo,
+        None,
+        std::slice::from_ref(&base_sha),
+        "origin-main",
+    )
+    .expect_err("renaming away a human-edited file must fail closed");
+    assert!(
+        matches!(err, GitBridgeError::Invalid(_)),
+        "expected GitBridgeError::Invalid, got {err:?}"
+    );
+    assert!(err.to_string().contains("d.txt"), "{err}");
+    assert_eq!(
+        co.read("a.txt"),
+        A_BASE,
+        "a.txt must stay untouched on rename refusal"
+    );
+    assert_eq!(
+        co.read("d.txt"),
+        human_d,
+        "human-edited d.txt must stay intact on rename refusal"
+    );
+    assert!(
+        !co.exists("d_renamed.txt"),
+        "d_renamed.txt must NOT be created when removing d.txt fails"
+    );
+
+    // 3. Once `d.txt` matches base on disk, clean rename succeeds.
+    write_files(&co.repo, &[("d.txt", D_BASE)]);
+    let rep = export_surgical_verified(
+        &co.adapter,
+        &co.base,
+        &target_rename,
+        &co.repo,
+        &co.repo,
+        None,
+        std::slice::from_ref(&base_sha),
+        "origin-main",
+    )
+    .expect("clean rename should succeed");
+    assert_eq!(rep.files_deleted, ["d.txt"]);
+    assert!(!co.exists("d.txt"));
+    assert_eq!(co.read("d_renamed.txt"), D_BASE);
+    assert_eq!(co.read("a.txt"), "sace edit a\n");
 }

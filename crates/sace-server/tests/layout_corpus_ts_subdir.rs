@@ -7,7 +7,7 @@ mod corpus {
     use std::sync::Arc;
 
     use axum::{Router, body::Body};
-    use http::{HeaderMap, Request, StatusCode};
+    use http::{Request, StatusCode};
     use http_body_util::BodyExt as _;
     use sace_server::auth::{Role, TokenStore};
     use sace_server::metrics::ServerMetrics;
@@ -50,13 +50,12 @@ mod corpus {
     }
 
     impl Mcp {
-        async fn post(&self, request: Value) -> (HeaderMap, Value) {
-            let mut builder = Request::post("/v1/repos/corpus/mcp")
-                .header("accept", "application/json")
+        async fn post(&self, request: Value) -> Value {
+            let mut builder = Request::post("/v1/repos/corpus/sgp")
                 .header("content-type", "application/json")
                 .header("authorization", format!("Bearer {}", self.token));
             if let Some(session) = &self.session {
-                builder = builder.header("mcp-session-id", session);
+                builder = builder.header("x-sace-session", session);
             }
             let response = self
                 .router
@@ -66,23 +65,91 @@ mod corpus {
                 .unwrap();
             let (parts, body) = response.into_parts();
             let bytes = body.collect().await.unwrap().to_bytes();
-            assert_eq!(parts.status, StatusCode::OK, "{bytes:?}");
-            (parts.headers, serde_json::from_slice(&bytes).unwrap())
+            assert_eq!(
+                parts.status,
+                StatusCode::OK,
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+            serde_json::from_slice(&bytes).unwrap()
         }
 
         async fn call(&self, name: &str, args: Value) -> Value {
-            let (_, reply) = self
-                .post(json!({
-                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                    "params": {"name": name, "arguments": args}
-                }))
-                .await;
-            assert!(reply.get("error").is_none(), "{name}: {reply}");
-            let payload: Value =
-                serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap())
-                    .unwrap();
-            assert_eq!(payload["ok"], true, "{name}: {payload}");
-            payload["result"].clone()
+            let pipeline = sgp_pipeline_for(name, &args);
+            let reply = self.post(pipeline).await;
+            sgp_extract(name, &reply)
+        }
+    }
+
+    fn sgp_pipeline_for(name: &str, args: &Value) -> Value {
+        let tx_id = args.get("tx_id").and_then(Value::as_u64);
+        let tx_block = |id: Option<u64>| match id {
+            Some(t) => json!({ "tx_id": t, "keep_tx_on_error": true }),
+            None => json!({ "ref": "main", "keep_tx_on_error": true }),
+        };
+        match name {
+            "head" => json!({ "steps": [{ "op": "head" }] }),
+            "list_containers" => json!({ "steps": [{ "op": "list" }] }),
+            "read_container" => {
+                let mut step = json!({
+                    "op": "read",
+                    "targets": [args["path"]],
+                    "scope": "file",
+                });
+                if args
+                    .get("include_bodies")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    step["bodies"] = json!(true);
+                }
+                json!({ "steps": [step] })
+            }
+            "read_symbol" => json!({ "steps": [{ "op": "read", "targets": [args["symbol_id"]] }] }),
+            "begin_tx" => json!({
+                "tx": { "ref": args.get("ref").and_then(Value::as_str).unwrap_or("main"), "keep_tx_on_error": true },
+                "steps": [{ "op": "preview" }]
+            }),
+            "replace_in_symbol" => json!({
+                "tx": tx_block(tx_id),
+                "steps": [{
+                    "op": "edit",
+                    "target": args["symbol_id"],
+                    "old": args["old"],
+                    "new": args["new"],
+                }]
+            }),
+            "preview_tx" => json!({
+                "tx": tx_block(tx_id),
+                "steps": [{ "op": "preview" }]
+            }),
+            "commit" => json!({
+                "tx": tx_block(tx_id),
+                "steps": [{ "op": "commit", "message": args.get("message").and_then(Value::as_str).unwrap_or("commit") }]
+            }),
+            "abort" => json!({
+                "tx": tx_block(tx_id),
+                "steps": [{ "op": "abort" }]
+            }),
+            "export_git" => {
+                let mut step = args.as_object().cloned().unwrap_or_default();
+                step.insert("op".into(), json!("export_git"));
+                json!({ "steps": [Value::Object(step)] })
+            }
+            other => json!({ "steps": [{ "op": other }] }),
+        }
+    }
+
+    fn sgp_extract(name: &str, reply: &Value) -> Value {
+        assert_eq!(reply["ok"], true, "{name}: {reply}");
+        if name == "begin_tx" {
+            return json!({ "tx_id": reply["result"]["tx_id"] });
+        }
+        let step = &reply["result"]["steps"][0]["result"];
+        match name {
+            "read_container" => step["containers"][0].clone(),
+            "read_symbol" => step["symbols"][0].clone(),
+            _ => step.clone(),
         }
     }
 
@@ -92,15 +159,21 @@ mod corpus {
             .any(|bin| sace_host::resolve_program(bin, None).is_some())
     }
 
+    struct CommentProbe<'a> {
+        path: &'a str,
+        snippet: &'a str,
+    }
+
     async fn round_trip_with_adapter(
         label: &str,
         adapter_spec: &str,
         fixtures: &[(&str, &str)],
         links: &[(&str, &str)],
         target: &str,
-        old: &str,
-        new: &str,
+        edit: (&str, &str),
+        comment_probe: Option<CommentProbe<'_>>,
     ) {
+        let (old, new) = edit;
         let shared_node_modules =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../adapters/ts/node_modules");
         if adapter_spec == "typescript=builtin"
@@ -186,26 +259,53 @@ mod corpus {
             ServerConfig {
                 data_dir: data,
                 // Raw canonical tools: opt out of the enforced default `sgp` profile.
-                tool_profile: sace_mcp::ToolProfile::Core,
                 ..ServerConfig::default()
             },
             auth,
             Arc::new(registry),
             Arc::new(ServerMetrics::new()),
         );
-        let mut mcp = Mcp {
+        let mcp = Mcp {
             router: build_router(state),
             token,
-            session: None,
+            session: Some(http::HeaderValue::from_static("ts-subdir-sgp-session")),
         };
-        let (headers, _) = mcp
-            .post(json!({
-                "jsonrpc": "2.0", "id": 1, "method": "initialize",
-                "params": {"protocolVersion": "2025-03-26", "capabilities": {},
-                           "clientInfo": {"name": "layout-corpus", "version": "1"}}
-            }))
+        if let Some(probe) = comment_probe {
+            let probe_outline = mcp
+                .call("read_container", json!({"path": probe.path}))
+                .await;
+            assert_eq!(probe_outline["language"], "typescript", "{probe_outline}");
+            let mut probe_symbol = None;
+            for member in probe_outline["outline"].as_array().unwrap() {
+                let id = member["symbol_id"].as_str().unwrap();
+                let read = mcp.call("read_symbol", json!({"symbol_id": id})).await;
+                if read["symbol"]["body"]
+                    .as_str()
+                    .unwrap()
+                    .contains(probe.snippet)
+                {
+                    assert!(probe_symbol.replace(id).is_none(), "{probe_outline}");
+                }
+            }
+            let probe_tx = mcp.call("begin_tx", json!({})).await["tx_id"]
+                .as_u64()
+                .unwrap();
+            let commented = format!("/* layout-corpus probe */ {}", probe.snippet);
+            mcp.call(
+                "replace_in_symbol",
+                json!({
+                    "tx_id": probe_tx,
+                    "symbol_id": probe_symbol.unwrap(),
+                    "old": probe.snippet,
+                    "new": commented,
+                }),
+            )
             .await;
-        mcp.session = Some(headers["mcp-session-id"].clone());
+            let probe_preview = mcp.call("preview_tx", json!({"tx_id": probe_tx})).await;
+            assert_eq!(probe_preview["would_commit"], true, "{probe_preview}");
+            assert_eq!(probe_preview["diagnostics"], json!([]), "{probe_preview}");
+            mcp.call("abort", json!({"tx_id": probe_tx})).await;
+        }
 
         let outline = mcp.call("read_container", json!({"path": target})).await;
         assert_eq!(outline["language"], "typescript", "{outline}");
@@ -227,6 +327,7 @@ mod corpus {
         .await;
         let preview = mcp.call("preview_tx", json!({"tx_id": tx})).await;
         assert_eq!(preview["would_commit"], true, "{preview}");
+        assert_eq!(preview["diagnostics"], json!([]), "{preview}");
         mcp.call("commit", json!({"tx_id": tx, "message": "Update fixture"}))
             .await;
         let export = mcp
@@ -290,8 +391,8 @@ mod corpus {
             fixtures,
             &[],
             target,
-            old,
-            new,
+            (old, new),
+            None,
         )
         .await;
     }
@@ -449,8 +550,11 @@ mod corpus {
             AMBIENT_FIXTURES,
             &[],
             AMBIENT_TARGET,
-            "attempt + config.retries",
-            "attempt * config.retries",
+            ("attempt + config.retries", "attempt * config.retries"),
+            Some(CommentProbe {
+                path: AMBIENT_TARGET,
+                snippet: "return `${BUILD_ID}:${attempt + config.retries}`;",
+            }),
         )
         .await;
     }
@@ -463,8 +567,11 @@ mod corpus {
             BUN_FIXTURES,
             BUN_LINKS,
             BUN_TARGET,
-            "previous + 1",
-            "previous + 2",
+            ("previous + 1", "previous + 2"),
+            Some(CommentProbe {
+                path: BUN_TARGET,
+                snippet: "const bump = () => setForm((previous) => previous + 1);",
+            }),
         )
         .await;
     }
@@ -477,8 +584,11 @@ mod corpus {
             NESTED_FIXTURES,
             &[],
             NESTED_TARGET,
-            "identity(2)",
-            "identity(7)",
+            ("identity(2)", "identity(7)"),
+            Some(CommentProbe {
+                path: "frontend/libs/a/src/caller.ts",
+                snippet: "return total() * 2;",
+            }),
         )
         .await;
     }
@@ -491,8 +601,11 @@ mod corpus {
             MIXED_FIXTURES,
             &[],
             MIXED_TARGET,
-            "return 2;",
-            "return 7;",
+            ("return 2;", "return 7;"),
+            Some(CommentProbe {
+                path: "packages/legacy/src/label.js",
+                snippet: "return 'legacy';",
+            }),
         )
         .await;
     }

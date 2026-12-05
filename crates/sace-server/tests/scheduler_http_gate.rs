@@ -1,15 +1,12 @@
-//! Real HTTP / MCP stack integration test for the 3-lane `LaneScheduler` admission gate
-//! (issue #101).
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
+//! Full HTTP -> `sgp_http` -> `RepoHandle` -> `LaneScheduler` admission gate test (issue #101).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use axum::Router;
 use axum::body::Body;
-use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
-use axum::http::{Method, Request};
+use axum::http::{Method, Request, StatusCode, header};
 use http_body_util::BodyExt as _;
 use sace_engine::{Clock, SimClock};
 use sace_server::auth::{Role, TokenStore};
-use sace_server::mcp_http::SESSION_HEADER;
+use sace_server::http_client::SGP_SESSION_HEADER;
 use sace_server::metrics::ServerMetrics;
 use sace_server::registry::{RegistryConfig, RepoRegistry};
 use sace_server::scheduler::{COMPILE_WEIGHT_MB, JobLane, LaneScheduler, TestClass};
@@ -19,117 +16,77 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tower::ServiceExt as _;
 
-const GATE_REPO: &str = "lanes";
+const GATE_REPO: &str = "gate";
 
-struct McpReply {
+struct GateReply {
     status: u16,
-    session_id: Option<String>,
+    retry_after: Option<String>,
     body: Value,
 }
 
-impl McpReply {
-    fn tool(&self) -> Option<Value> {
-        let text = self
-            .body
-            .get("result")?
-            .get("content")?
-            .get(0)?
-            .get("text")?
-            .as_str()?;
-        serde_json::from_str(text).ok()
-    }
-
-    fn tool_ok(&self) -> bool {
-        self.tool()
-            .and_then(|t| t.get("ok").and_then(Value::as_bool))
-            .unwrap_or(false)
+impl GateReply {
+    fn ok(&self) -> bool {
+        self.status == 200 && self.body["ok"] == json!(true)
     }
 }
 
-async fn post_mcp(router: &Router, token: &str, session: Option<&str>, body: &Value) -> McpReply {
-    let mut builder = Request::builder()
+async fn gate_post(router: &Router, token: &str, session: &str, pipeline: &Value) -> GateReply {
+    let request = Request::builder()
         .method(Method::POST)
-        .uri(format!("/v1/repos/{GATE_REPO}/mcp"))
-        .header(CONTENT_TYPE, "application/json")
-        .header(ACCEPT, "application/json")
-        .header(AUTHORIZATION, format!("Bearer {token}"));
-    if let Some(session_id) = session {
-        builder = builder.header(SESSION_HEADER, session_id);
-    }
-    let request = builder
-        .body(Body::from(body.to_string()))
-        .expect("valid request");
-    let response = router
-        .clone()
-        .oneshot(request)
-        .await
-        .expect("router oneshot");
+        .uri(format!("/v1/repos/{GATE_REPO}/sgp"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(SGP_SESSION_HEADER, session)
+        .body(Body::from(pipeline.to_string()))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
     let status = response.status().as_u16();
-    let session_id = response
+    let retry_after = response
         .headers()
-        .get(SESSION_HEADER)
+        .get(header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
         .map(ToString::to_string);
-    let bytes = response
-        .into_body()
-        .collect()
-        .await
-        .expect("collect body")
-        .to_bytes();
-    let body = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).expect("json body")
-    };
-    McpReply {
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body = serde_json::from_slice(&bytes).unwrap();
+    GateReply {
         status,
-        session_id,
+        retry_after,
         body,
     }
 }
 
-async fn gate_session(router: &Router, token: &str) -> String {
-    let body = json!({
-        "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": { "protocolVersion": "2025-03-26", "capabilities": {},
-                    "clientInfo": { "name": "lanes", "version": "1" } },
-    });
-    let reply = post_mcp(router, token, None, &body).await;
-    assert_eq!(reply.status, 200, "initialize: {}", reply.body);
-    reply
-        .session_id
-        .expect("initialize mints an Mcp-Session-Id")
+fn assert_429(reply: &GateReply) -> &Value {
+    assert_eq!(
+        reply.status,
+        StatusCode::TOO_MANY_REQUESTS.as_u16(),
+        "{}",
+        reply.body
+    );
+    let retry_after: u64 = reply
+        .retry_after
+        .as_deref()
+        .expect("429 carries Retry-After header")
+        .parse()
+        .unwrap();
+    assert!(retry_after >= 1, "Retry-After must be >= 1s: {retry_after}");
+    assert_eq!(reply.body["ok"], json!(false), "{}", reply.body);
+    let err = reply
+        .body
+        .pointer("/result/error")
+        .or_else(|| reply.body.get("error"))
+        .unwrap_or(&reply.body);
+    assert!(
+        err.get("retry_after_ms").and_then(Value::as_u64).is_some()
+            || reply
+                .body
+                .pointer("/result/error/detail/retry_after_secs")
+                .is_some(),
+        "expected structured retry_after in 429 payload: {}",
+        reply.body
+    );
+    &reply.body
 }
 
-async fn gate_call(
-    router: &Router,
-    token: &str,
-    session: &str,
-    tool: &str,
-    args: &Value,
-) -> McpReply {
-    let body = json!({
-        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": { "name": tool, "arguments": args },
-    });
-    post_mcp(router, token, Some(session), &body).await
-}
-
-fn assert_429(reply: &McpReply, lane: &str) -> Value {
-    assert_eq!(reply.status, 429, "{lane}: {}", reply.body);
-    assert_eq!(reply.body["error"]["code"], -32029, "{}", reply.body);
-    let data = reply.body["error"]["data"].clone();
-    assert_eq!(data["lane"], lane, "{data}");
-    let retry = data["retry_after_secs"].as_u64().unwrap_or(0);
-    assert!(retry >= 1, "{data}");
-    data
-}
-
-/// The REAL HTTP / MCP stack (`build_router` over a `RepoRegistry` whose
-/// `RegistryConfig::scheduler` binds): with both heavy lanes saturated, `begin_tx` and reads are
-/// still served, `run_tests` / `preview_tx` / `commit` are refused at once with `429` +
-/// `retry_after_secs` (the tx stays open, nothing is reserved), and the same tx is admitted
-/// again once capacity returns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn server_scheduler_lanes_http_gate_refuses_heavy_and_serves_fast() {
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -158,21 +115,26 @@ async fn server_scheduler_lanes_http_gate_refuses_heavy_and_serves_fast() {
     let server = ServerConfig {
         data_dir: data,
         rate_limit_per_sec: 0,
-        // Raw canonical tools: opt out of the enforced default `sgp` profile.
-        tool_profile: sace_mcp::ToolProfile::Core,
         ..ServerConfig::default()
     };
     let metrics = Arc::new(ServerMetrics::new());
     let state = AppState::new(server, tokens, registry, metrics);
     let router = build_router(state);
-    let session = gate_session(&router, &token).await;
+    let session = "gate-s1";
 
-    let begun = gate_call(&router, &token, &session, "begin_tx", &json!({})).await;
-    assert!(begun.tool_ok(), "{}", begun.body);
-    let begun = begun.tool().unwrap();
-    let tx = begun["result"]["tx_id"].as_u64().unwrap();
+    let begun = gate_post(
+        &router,
+        &token,
+        session,
+        &json!({
+            "tx": { "ref": "main", "keep_tx_on_error": true },
+            "steps": [{ "op": "write_file", "path": "a.txt", "content": "updated\n", "overwrite": true }]
+        }),
+    )
+    .await;
+    assert!(begun.ok(), "{}", begun.body);
+    let tx = begun.body["result"]["tx_id"].as_u64().unwrap();
 
-    // Saturate both heavy lanes out of band: both Compile slots busy, the budget exactly full.
     let mut held = vec![
         scheduler.try_admit_compile().unwrap(),
         scheduler.try_admit_compile().unwrap(),
@@ -184,71 +146,77 @@ async fn server_scheduler_lanes_http_gate_refuses_heavy_and_serves_fast() {
     assert_eq!(saturated.used_mb, saturated.static_budget_mb);
     assert_eq!(saturated.free_compile_slots, 0);
 
-    // FastAst: reads and a new tx are served at 100% saturation.
-    let read = gate_call(
+    let read = gate_post(
         &router,
         &token,
-        &session,
-        "read_container",
-        &json!({ "path": "a.txt" }),
+        session,
+        &json!({ "steps": [{ "op": "read", "targets": ["a.txt"], "scope": "file" }] }),
     )
     .await;
-    assert!(read.tool_ok(), "{}", read.body);
-    let second = gate_call(&router, &token, &session, "begin_tx", &json!({})).await;
-    assert!(second.tool_ok(), "{}", second.body);
+    assert!(read.ok(), "{}", read.body);
+    let second = gate_post(
+        &router,
+        &token,
+        "gate-s2",
+        &json!({
+            "tx": { "ref": "main", "keep_tx_on_error": true },
+            "steps": [{ "op": "write_file", "path": "b.txt", "content": "new\n" }]
+        }),
+    )
+    .await;
+    assert!(second.ok(), "{}", second.body);
 
-    // Heavy lanes: refused at once, nothing reserved, the tx stays open.
-    let test = assert_429(
-        &gate_call(
-            &router,
-            &token,
-            &session,
-            "run_tests",
-            &json!({ "command": "true" }),
-        )
-        .await,
-        "test",
-    );
-    assert!(test.get("tx_id").is_none(), "{test}");
-    let preview = assert_429(
-        &gate_call(
-            &router,
-            &token,
-            &session,
-            "preview_tx",
-            &json!({ "tx_id": tx }),
-        )
-        .await,
-        "compile",
-    );
-    assert_eq!(preview["tx_id"], tx);
-    assert_eq!(preview["tx_alive"], true);
-    let commit = gate_call(
+    let test = gate_post(
         &router,
         &token,
-        &session,
-        "commit",
-        &json!({ "tx_id": tx, "message": "m" }),
+        session,
+        &json!({ "steps": [{ "op": "test", "command": ["true"] }] }),
     )
     .await;
-    assert_429(&commit, "compile");
+    assert_429(&test);
+
+    let preview = gate_post(
+        &router,
+        &token,
+        session,
+        &json!({
+            "tx": { "tx_id": tx, "keep_tx_on_error": true },
+            "steps": [{ "op": "preview" }]
+        }),
+    )
+    .await;
+    let preview_body = assert_429(&preview);
+    assert_eq!(preview_body["result"]["tx_id"], tx, "{preview_body}");
+    assert_eq!(preview_body["result"]["tx_alive"], true, "{preview_body}");
+
+    let commit = gate_post(
+        &router,
+        &token,
+        session,
+        &json!({
+            "tx": { "tx_id": tx, "keep_tx_on_error": true },
+            "steps": [{ "op": "commit", "message": "m" }]
+        }),
+    )
+    .await;
+    assert_429(&commit);
     assert_eq!(scheduler.snapshot(), saturated, "a 429 reserves nothing");
     assert_eq!(scheduler.rejected_total(JobLane::FastAst), 0);
     assert!(scheduler.rejected_total(JobLane::Compile) >= 2);
     assert!(scheduler.rejected_total(JobLane::Test) >= 1);
 
-    // Capacity returns: the same (still open) tx is admitted and every permit drains.
     drop(held);
-    let preview = gate_call(
+    let preview = gate_post(
         &router,
         &token,
-        &session,
-        "preview_tx",
-        &json!({ "tx_id": tx }),
+        session,
+        &json!({
+            "tx": { "tx_id": tx, "keep_tx_on_error": true },
+            "steps": [{ "op": "preview" }]
+        }),
     )
     .await;
-    assert_eq!(preview.status, 200, "{}", preview.body);
-    assert!(preview.body.get("error").is_none(), "{}", preview.body);
+    assert!(preview.ok(), "{}", preview.body);
     let snap = scheduler.snapshot();
     assert!(snap.is_drained(), "{snap:?}");
     assert_eq!(snap.fast_active, 0);

@@ -24,7 +24,8 @@ pub(super) fn checkout(
         if !output.status.success() {
             return Err("the selected path is not a Git checkout".into());
         }
-        let root = PathBuf::from(String::from_utf8(output.stdout)?.trim_end()).canonicalize()?;
+        let root =
+            sace_host::canonical_plain(Path::new(String::from_utf8(output.stdout)?.trim_end()))?;
         return Ok((
             repo_id(repo, root.file_name().and_then(|name| name.to_str()))?,
             root,
@@ -89,7 +90,7 @@ pub(super) fn checkout(
             return Err("Git clone failed. Check Git access and the remote URL".into());
         }
     }
-    Ok((repo, root.canonicalize()?))
+    Ok((repo, sace_host::canonical_plain(&root)?))
 }
 
 fn repo_id(explicit: Option<&str>, fallback: Option<&str>) -> super::Result<String> {

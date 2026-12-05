@@ -443,10 +443,10 @@ fn normalize_sha256(raw: &str) -> Result<String, StreamUploadError> {
     Ok(lower)
 }
 
-/// Fresh 128-bit upload id (32 hex characters) from the OS CSPRNG via `rustls`' `ring` provider.
+/// Fresh 128-bit upload id (32 hex characters) from the OS CSPRNG via `rustls`' `aws-lc-rs` provider.
 fn new_upload_id() -> Result<String, StreamUploadError> {
     let mut buf = [0u8; 16];
-    rustls::crypto::ring::default_provider()
+    crate::tls::default_crypto_provider()
         .secure_random
         .fill(&mut buf)
         .map_err(|_| {

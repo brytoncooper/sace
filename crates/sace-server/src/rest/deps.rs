@@ -112,8 +112,7 @@ pub(crate) fn install_packages_on_runtime(
 mod tests {
     //! RBAC, validation and tool dispatch against a fake backend that records `call_tool`.
     use super::*;
-    use crate::rest::{BeginTxRequest, Readiness, RegisterRepoRequest, RepoSummary};
-    use crate::tx_store::DurableTxMeta;
+    use crate::rest::mock::MockRestBackend;
     use axum::Router;
     use axum::body::Body;
     use axum::http::{Request, header};
@@ -124,95 +123,43 @@ mod tests {
 
     type ToolCall = (String, String, String, Value);
 
-    #[derive(Clone, Default)]
-    struct DepsFake {
-        calls: Arc<Mutex<Vec<ToolCall>>>,
-    }
-
-    fn claims(agent_id: &str, role: Role) -> AgentClaims {
-        AgentClaims {
-            agent_id: agent_id.to_string(),
-            role,
-            repos: vec!["alpha".to_string()],
-            allow_paths: Vec::new(),
-            deny_paths: Vec::new(),
-            allow_protected: false,
-        }
-    }
-
-    impl RestBackend for DepsFake {
-        fn authenticate(&self, bearer_token: &str) -> Option<AgentClaims> {
-            match bearer_token {
-                "reader-tok" => Some(claims("reader", Role::Read)),
-                "committer-tok" => Some(claims("agent-a", Role::Commit)),
-                "admin-tok" => Some(claims("admin", Role::Admin)),
-                _ => None,
+    fn deps_backend() -> (MockRestBackend, Arc<Mutex<Vec<ToolCall>>>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&calls);
+        let fake = MockRestBackend::default();
+        fake.with(|s| {
+            for (tok, agent, role) in [
+                ("reader-tok", "reader", Role::Read),
+                ("committer-tok", "agent-a", Role::Commit),
+                ("admin-tok", "admin", Role::Admin),
+            ] {
+                s.tokens
+                    .insert(tok.to_string(), MockRestBackend::claims(agent, role, &["alpha"]));
             }
-        }
-
-        fn readiness(&self) -> Result<Readiness, RestError> {
-            Ok(Readiness {
-                repo_count: 1,
-                token_count: 3,
-            })
-        }
-
-        fn list_repos(&self) -> Vec<RepoSummary> {
-            Vec::new()
-        }
-
-        fn register_repo(&self, _request: &RegisterRepoRequest) -> Result<RepoSummary, RestError> {
-            Err(RestError::forbidden("not in this fake"))
-        }
-
-        fn call_tool(
-            &self,
-            repo_id: &str,
-            claims: &AgentClaims,
-            tool: &str,
-            params: &Value,
-        ) -> Result<Value, RestError> {
-            self.calls.lock().unwrap().push((
-                repo_id.to_string(),
-                claims.agent_id.clone(),
-                tool.to_string(),
-                params.clone(),
-            ));
-            if params.get("branch").and_then(Value::as_str) == Some("missing") {
-                return Err(RestError::from_tool_error(
-                    "install_packages branch_not_found: SACE ref `missing` not found",
+            s.on_call_tool = Some(Arc::new(move |_b, repo_id, claims, tool, params| {
+                recorded.lock().unwrap().push((
+                    repo_id.to_string(),
+                    claims.agent_id.clone(),
+                    tool.to_string(),
+                    params.clone(),
                 ));
-            }
-            Ok(json!({ "manager": "npm", "commit_id": "c1", "updated_files": ["package.json"] }))
-        }
-
-        fn begin_tx(
-            &self,
-            _repo_id: &str,
-            _claims: &AgentClaims,
-            _request: &BeginTxRequest,
-        ) -> Result<DurableTxMeta, RestError> {
-            Err(RestError::forbidden("not in this fake"))
-        }
-
-        fn get_tx(&self, _repo_id: &str, tx_id: &str) -> Result<DurableTxMeta, RestError> {
-            Err(RestError::not_found(format!(
-                "transaction not found: {tx_id}"
-            )))
-        }
-
-        fn heartbeat_tx(&self, repo_id: &str, tx_id: &str) -> Result<DurableTxMeta, RestError> {
-            self.get_tx(repo_id, tx_id)
-        }
-
-        fn abort_tx(&self, repo_id: &str, tx_id: &str) -> Result<DurableTxMeta, RestError> {
-            self.get_tx(repo_id, tx_id)
-        }
+                if params.get("branch").and_then(Value::as_str) == Some("missing") {
+                    return Err(RestError::from_tool_error(
+                        "install_packages branch_not_found: SACE ref `missing` not found",
+                    ));
+                }
+                Ok(json!({ "manager": "npm", "commit_id": "c1", "updated_files": ["package.json"] }))
+            }));
+        });
+        (fake, calls)
     }
 
-    fn app(fake: &DepsFake) -> Router {
+    fn app(fake: &MockRestBackend) -> Router {
         Router::new()
-            .route("/v1/repos/{repo}/deps", post(manage_deps::<DepsFake>))
+            .route(
+                "/v1/repos/{repo}/deps",
+                post(manage_deps::<MockRestBackend>),
+            )
             .with_state(fake.clone())
     }
 
@@ -236,7 +183,7 @@ mod tests {
 
     #[tokio::test]
     async fn deps_route_needs_commit_validates_and_runs_install_packages() {
-        let fake = DepsFake::default();
+        let (fake, calls) = deps_backend();
         let app = app(&fake);
         let uri = "/v1/repos/alpha/deps";
         let body = r#"{"action":"add","packages":["left-pad@^1.3.0"],"dev":true}"#;
@@ -266,7 +213,7 @@ mod tests {
             assert_eq!(reply["ok"], false);
         }
         assert!(
-            fake.calls.lock().unwrap().is_empty(),
+            calls.lock().unwrap().is_empty(),
             "nothing invalid reaches the tool"
         );
 
@@ -275,7 +222,7 @@ mod tests {
         assert_eq!(reply["ok"], true);
         assert_eq!(reply["repo"], "alpha");
         assert_eq!(reply["result"]["commit_id"], "c1");
-        let calls = fake.calls.lock().unwrap().clone();
+        let calls = calls.lock().unwrap().clone();
         assert_eq!(calls.len(), 1);
         let (repo, agent, tool, params) = &calls[0];
         assert_eq!(

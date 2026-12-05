@@ -20,13 +20,18 @@ use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tower_service::Service;
 
-/// TLS configuration for `sace-server`.
+/// PEM paths and transport policy for serving HTTPS (and optional mutual TLS).
+///
+/// Certificates should use Ed25519 or ECDSA P-384 keys (avoid RSA-2048).
 #[derive(Debug, Clone)]
 pub struct TlsConfig {
     pub cert_pem: PathBuf,
     pub key_pem: PathBuf,
     /// Optional CA bundle enabling mutual TLS client certificate verification.
     pub client_ca_pem: Option<PathBuf>,
+    /// When `true`, accept ONLY NIST FIPS 203 hybrid post-quantum key exchange
+    /// (`X25519MLKEM768`) and reject classical-only peers (`--require-pq`).
+    pub require_pq: bool,
 }
 
 /// Typed, fail-closed errors for TLS material loading and listener setup.
@@ -78,10 +83,37 @@ pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Back-off after a non-fatal `accept()` error (e.g. `EMFILE`) so the loop never spins.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
-/// Install `ring` as the process-wide rustls crypto provider (no-op if one is already installed).
+/// Shared `aws-lc-rs` crypto provider preferring NIST FIPS 203 hybrid post-quantum key exchange
+/// (`X25519MLKEM768`) first, with classical TLS 1.3 fallback (`X25519`, `SECP256R1`, `SECP384R1`)
+/// unless `require_pq` is `true`, in which case ONLY `X25519MLKEM768` is permitted.
+#[must_use]
+pub fn crypto_provider(require_pq: bool) -> CryptoProvider {
+    use rustls::crypto::aws_lc_rs::kx_group;
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = if require_pq {
+        vec![kx_group::X25519MLKEM768]
+    } else {
+        vec![
+            kx_group::X25519MLKEM768,
+            kx_group::X25519,
+            kx_group::SECP256R1,
+            kx_group::SECP384R1,
+        ]
+    };
+    provider
+}
+
+/// Default `aws-lc-rs` crypto provider preferring `X25519MLKEM768` with classical fallback.
+#[must_use]
+pub fn default_crypto_provider() -> CryptoProvider {
+    crypto_provider(false)
+}
+
+/// Install `aws-lc-rs` (PQ-preferring) as the process-wide rustls crypto provider
+/// (no-op if one is already installed).
 pub fn install_crypto_provider() {
     // `Err` only means another provider won the race; either way a provider is installed.
-    let _already_installed = rustls::crypto::ring::default_provider().install_default();
+    let _already_installed = default_crypto_provider().install_default();
 }
 
 fn read_pem(what: &'static str, path: &Path) -> Result<Vec<u8>, TlsError> {
@@ -123,17 +155,18 @@ fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, TlsError> {
         })
 }
 
-/// Load the server cert chain + private key (and, for mTLS, the client CA bundle) into a rustls
-/// `ServerConfig` advertising ALPN `h2` and `http/1.1`. Fails closed on any missing or corrupt
+/// Load the server cert chain + private key (and, for mTLS, the client CA bundle) into a TLS 1.3-only
+/// rustls `ServerConfig` advertising ALPN `h2` and `http/1.1` with hybrid PQ (`X25519MLKEM768`)
+/// preferred (or required when `cfg.require_pq` is set). Fails closed on any missing or corrupt
 /// material; with `client_ca_pem` set, clients without a certificate chaining to it are refused.
 pub fn load_server_config(cfg: &TlsConfig) -> Result<Arc<rustls::ServerConfig>, TlsError> {
     install_crypto_provider();
-    let provider: Arc<CryptoProvider> = Arc::new(rustls::crypto::ring::default_provider());
+    let provider: Arc<CryptoProvider> = Arc::new(crypto_provider(cfg.require_pq));
     let certs = load_certs("certificate", &cfg.cert_pem)?;
     let key = load_private_key(&cfg.key_pem)?;
 
     let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
-        .with_safe_default_protocol_versions()?;
+        .with_protocol_versions(&[&rustls::version::TLS13])?;
     let builder = match &cfg.client_ca_pem {
         Some(ca_path) => {
             let mut roots = RootCertStore::empty();
@@ -320,20 +353,20 @@ mod tests {
         client: CertifiedKey<KeyPair>,
     }
 
-    fn pki() -> Pki {
-        let ca_key = KeyPair::generate().unwrap();
+    fn pki_with_alg(alg: &'static rcgen::SignatureAlgorithm) -> Pki {
+        let ca_key = KeyPair::generate_for(alg).unwrap();
         let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let ca_cert = ca_params.self_signed(&ca_key).unwrap();
         let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
 
-        let server_key = KeyPair::generate().unwrap();
+        let server_key = KeyPair::generate_for(alg).unwrap();
         let server_cert = CertificateParams::new(vec!["localhost".to_string()])
             .unwrap()
             .signed_by(&server_key, &issuer)
             .unwrap();
 
-        let client_key = KeyPair::generate().unwrap();
+        let client_key = KeyPair::generate_for(alg).unwrap();
         let client_cert = CertificateParams::new(vec!["agent-01".to_string()])
             .unwrap()
             .signed_by(&client_key, &issuer)
@@ -350,23 +383,35 @@ mod tests {
         }
     }
 
+    fn pki() -> Pki {
+        pki_with_alg(&rcgen::PKCS_ED25519)
+    }
+
     fn tls_config(pki: &Pki, mtls: bool) -> TlsConfig {
+        tls_config_with_pq(pki, mtls, false)
+    }
+
+    fn tls_config_with_pq(pki: &Pki, mtls: bool, require_pq: bool) -> TlsConfig {
         let dir = temp_dir();
         TlsConfig {
             cert_pem: write(&dir, "server.pem", &pki.server_cert_pem),
             key_pem: write(&dir, "server.key", &pki.server_key_pem),
             client_ca_pem: mtls.then(|| write(&dir, "ca.pem", &pki.ca_cert_pem)),
+            require_pq,
         }
     }
 
-    fn connector(pki: &Pki, client_cert: bool) -> TlsConnector {
+    fn connector_with_provider(
+        pki: &Pki,
+        client_cert: bool,
+        provider: rustls::crypto::CryptoProvider,
+    ) -> TlsConnector {
         let mut roots = RootCertStore::empty();
         for cert in rustls_pemfile::certs(&mut pki.ca_cert_pem.as_bytes()) {
             roots.add(cert.unwrap()).unwrap();
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let builder = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+        let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_root_certificates(roots);
         let config = if client_cert {
@@ -381,6 +426,10 @@ mod tests {
             builder.with_no_client_auth()
         };
         TlsConnector::from(Arc::new(config))
+    }
+
+    fn connector(pki: &Pki, client_cert: bool) -> TlsConnector {
+        connector_with_provider(pki, client_cert, super::default_crypto_provider())
     }
 
     type Server = (
@@ -571,7 +620,9 @@ mod tests {
             Err(TlsError::NoCertificates { .. })
         ));
 
-        let other_key = KeyPair::generate().unwrap().serialize_pem();
+        let other_key = KeyPair::generate_for(&rcgen::PKCS_ED25519)
+            .unwrap()
+            .serialize_pem();
         let mismatched = TlsConfig {
             key_pem: write(&dir, "other.key", &other_key),
             ..good.clone()
@@ -579,5 +630,138 @@ mod tests {
         assert!(load_server_config(&mismatched).is_err());
 
         assert!(load_server_config(&good).is_ok());
+    }
+
+    #[tokio::test]
+    async fn tls13_negotiates_x25519mlkem768_hybrid_pq() {
+        let pki = pki();
+        let (addr, tx, handle) = boot_https(&tls_config(&pki, false)).await;
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let name = ServerName::try_from("localhost").unwrap();
+        let stream = connector(&pki, false).connect(name, tcp).await.unwrap();
+        let conn = stream.get_ref().1;
+        assert_eq!(
+            conn.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3),
+            "only TLS 1.3 may be negotiated"
+        );
+        assert_eq!(
+            conn.negotiated_key_exchange_group()
+                .map(rustls::crypto::SupportedKxGroup::name),
+            Some(rustls::NamedGroup::X25519MLKEM768),
+            "default loopback handshake must negotiate hybrid PQ X25519MLKEM768"
+        );
+        drop(stream);
+        stop(tx, handle).await;
+    }
+
+    #[tokio::test]
+    async fn require_pq_rejects_classical_only_client_and_allows_pq_client() {
+        let pki = pki();
+        let mut classical_provider = rustls::crypto::aws_lc_rs::default_provider();
+        classical_provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+        let classical = connector_with_provider(&pki, false, classical_provider);
+        let pq = connector_with_provider(&pki, false, super::crypto_provider(true));
+
+        // With `--require-pq`: classical-only client is rejected, PQ client succeeds.
+        let (addr, tx, handle) = boot_https(&tls_config_with_pq(&pki, false, true)).await;
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let name = ServerName::try_from("localhost").unwrap();
+        let rejected = classical.connect(name.clone(), tcp).await;
+        assert!(
+            rejected.is_err(),
+            "classical-only X25519 client must be rejected when require_pq=true"
+        );
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let accepted = pq.connect(name.clone(), tcp).await.unwrap();
+        assert_eq!(
+            accepted.get_ref().1.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        assert_eq!(
+            accepted
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(rustls::crypto::SupportedKxGroup::name),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        drop(accepted);
+        stop(tx, handle).await;
+
+        // Without `--require-pq`: classical-only X25519 client falls back gracefully on TLS 1.3.
+        let (addr, tx, handle) = boot_https(&tls_config_with_pq(&pki, false, false)).await;
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let fallback = classical.connect(name, tcp).await.unwrap();
+        assert_eq!(
+            fallback.get_ref().1.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        assert_eq!(
+            fallback
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(rustls::crypto::SupportedKxGroup::name),
+            Some(rustls::NamedGroup::X25519)
+        );
+        drop(fallback);
+        stop(tx, handle).await;
+    }
+
+    #[tokio::test]
+    async fn ecdsa_p384_certificate_works_with_tls13_and_pq() {
+        let pki = pki_with_alg(&rcgen::PKCS_ECDSA_P384_SHA384);
+        let (addr, tx, handle) = boot_https(&tls_config(&pki, false)).await;
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let name = ServerName::try_from("localhost").unwrap();
+        let stream = connector(&pki, false).connect(name, tcp).await.unwrap();
+        let conn = stream.get_ref().1;
+        assert_eq!(
+            conn.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        assert_eq!(
+            conn.negotiated_key_exchange_group()
+                .map(rustls::crypto::SupportedKxGroup::name),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        drop(stream);
+        stop(tx, handle).await;
+    }
+
+    #[test]
+    fn cargo_toml_has_zero_tls12_feature_and_uses_aws_lc_rs() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let server_toml = std::fs::read_to_string(manifest_dir.join("Cargo.toml")).unwrap();
+        let workspace_toml = std::fs::read_to_string(
+            manifest_dir
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("Cargo.toml"),
+        )
+        .unwrap();
+        assert!(
+            !server_toml.contains("\"tls12\""),
+            "crates/sace-server/Cargo.toml must not enable tls12"
+        );
+        assert!(
+            !workspace_toml.contains("\"tls12\""),
+            "workspace Cargo.toml must not enable tls12"
+        );
+        assert!(
+            !server_toml.contains("\"ring\""),
+            "crates/sace-server/Cargo.toml must use aws-lc-rs instead of ring"
+        );
+        assert!(
+            server_toml.contains("\"aws-lc-rs\""),
+            "crates/sace-server/Cargo.toml must enable aws-lc-rs"
+        );
+        assert!(
+            server_toml.contains("\"prefer-post-quantum\""),
+            "crates/sace-server/Cargo.toml must enable prefer-post-quantum"
+        );
     }
 }

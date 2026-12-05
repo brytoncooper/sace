@@ -466,20 +466,39 @@ enum Region {
 /// verbatim at the cursor, or the run of segments up to the next one found exactly once ahead of
 /// the cursor is a [`Region::Drift`] over the bytes in between.
 fn align_segments(text: &str, segments: &[ProjectedSegment]) -> Vec<Region> {
+    fn is_ident_byte_boundary(text: &str, range: std::ops::Range<usize>) -> bool {
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let starts_word = text[range.clone()].chars().next().is_some_and(is_word);
+        let ends_word = text[range.clone()].chars().next_back().is_some_and(is_word);
+        let prev_word = text[..range.start].chars().next_back().is_some_and(is_word);
+        let next_word = text[range.end..].chars().next().is_some_and(is_word);
+        !(starts_word && prev_word || ends_word && next_word)
+    }
     let mut regions = Vec::new();
     let mut cursor = 0;
     let mut index = 0;
     while index < segments.len() {
         let rest = text.get(cursor..).unwrap_or_default();
-        let segment = &segments[index].text;
-        if rest.starts_with(segment.as_str()) {
+        let seg = &segments[index];
+        let segment = &seg.text;
+        if rest.starts_with(segment.as_str())
+            && (seg.symbol_id.is_none()
+                || is_ident_byte_boundary(text, cursor..cursor + segment.len()))
+        {
             regions.push(Region::Aligned(index, cursor..cursor + segment.len()));
             cursor += segment.len();
             index += 1;
             continue;
         }
-        let resync = (index..segments.len())
-            .find_map(|next| unique_find(rest, &segments[next].text).map(|at| (next, cursor + at)));
+        let resync = (index..segments.len()).find_map(|next| {
+            let candidate = &segments[next];
+            unique_find(rest, &candidate.text).and_then(|at| {
+                let abs = cursor + at;
+                let ok = candidate.symbol_id.is_none()
+                    || is_ident_byte_boundary(text, abs..abs + candidate.text.len());
+                ok.then_some((next, abs))
+            })
+        });
         let (next, at) = resync.unwrap_or((segments.len(), text.len()));
         regions.push(Region::Drift(index..next, cursor..at));
         cursor = at;
@@ -669,7 +688,7 @@ fn rename_in_place(human: &str, before: &str, after: &str) -> Option<String> {
 /// the line it follows in `after` (or before the one it precedes), every other human byte stays.
 /// Blank lines are layout and never added or removed, except that a region left with only blank
 /// lines is emptied (its content is gone, so is its separator). `None` unless every removed line and every
-/// anchor occurs exactly once (the caller then emits the target rendering).
+/// anchor occurs exactly once (the caller then fails closed).
 fn merge_lines(human: &str, before: &str, after: &str) -> Option<String> {
     fn key(line: &str) -> &str {
         line.trim_end_matches(['\n', '\r'])
@@ -768,13 +787,15 @@ fn merge_lines(human: &str, before: &str, after: &str) -> Option<String> {
 /// deleted segments vanish and inserted segments are emitted at the position the target
 /// projection gives them (inside their parent for a child, between the right two statements for an
 /// import). Regions the human file formats differently from the projection are copied verbatim
-/// when untouched, renamed in place when the change is a pure identifier rename, and otherwise
-/// replaced by their target rendering as whole segments. Human bytes SACE does not model (bytes
-/// between aligned segments) are kept.
+/// when untouched, renamed in place when the change is a pure identifier rename, merged by whole
+/// lines when container-owned, and otherwise fail closed (`None`) so callers never clobber
+/// concurrent human edits on disk (#307). Human bytes SACE does not model (bytes between aligned
+/// segments) are kept.
 ///
 /// When the base projection IS the base file (byte-exact adapters on an imported base), the
 /// result is exactly the target projection. `None` when no base segment is found verbatim, line
-/// endings are mixed, or the edit script is too large: the caller then writes a full projection.
+/// endings are mixed, a drifted region has an unmergeable SACE edit, or the edit script is too
+/// large.
 pub fn splice_projection(
     base_text: &str,
     base: &[ProjectedSegment],
@@ -849,12 +870,30 @@ pub fn splice_projection(
                         && plan
                             .region_targets(segments.clone(), last)
                             .all(|t| target[t].symbol_id.is_none());
-                    let merged = rename_in_place(human, &before, &after).or_else(|| {
-                        container_owned
-                            .then(|| merge_lines(human, &before, &after))
-                            .flatten()
-                    });
-                    out.push_str(merged.as_deref().unwrap_or(&after));
+                    let merged = rename_in_place(human, &before, &after)
+                        .or_else(|| {
+                            // A synthesized container-owned header absent from disk (e.g. a TS
+                            // re-export barrel whose adapter projects an `import` line that the
+                            // human file does not carry): a pure identifier rename of that absent
+                            // header has no human bytes to rewrite or clobber.
+                            (container_owned
+                                && human.trim().is_empty()
+                                && identifier_rename(&before, &after).is_some())
+                            .then(|| human.to_string())
+                        })
+                        .or_else(|| {
+                            container_owned
+                                .then(|| merge_lines(human, &before, &after))
+                                .flatten()
+                        });
+                    let Some(text) = merged else {
+                        // A drifted region whose SACE edit could not be merged cleanly into
+                        // the human bytes (neither in-place identifier rename nor whole-line
+                        // header merge succeeded): fail closed instead of clobbering concurrent
+                        // human edits on disk (#307).
+                        return None;
+                    };
+                    out.push_str(&text);
                 }
                 plan.emit_inserts(&mut out, Some(last));
             }
@@ -2029,10 +2068,31 @@ mod tests {
     }
 
     #[test]
-    fn splice_header_rename_takes_the_target_rendering_when_ambiguous() {
-        // The old name also sits on a statement both headers keep: renaming it there would
-        // diverge, so the drifted header takes its target rendering (whole statements, never a
-        // half-renamed line) and every other byte is kept.
+    fn splice_keeps_absent_synthesized_header_empty_on_pure_rename() {
+        let mk = |sym: Option<&str>, text: &str| ProjectedSegment {
+            symbol_id: sym.map(str::to_string),
+            text: text.to_string(),
+        };
+        let base_text = "export { addTax } from \"./money.js\";\n";
+        let base = vec![
+            mk(None, "import { addTax } from \"./money.js\";\n\n"),
+            mk(Some("s1"), "export { addTax } from \"./money.js\";\n"),
+            mk(None, "\n"),
+        ];
+        let target = vec![
+            mk(None, "import { applyTax } from \"./money.js\";\n\n"),
+            mk(Some("s1"), "export { applyTax } from \"./money.js\";\n"),
+            mk(None, "\n"),
+        ];
+        let out =
+            splice_projection(base_text, &base, &target).expect("absent synthesized header rename");
+        assert_eq!(out, "export { applyTax } from \"./money.js\";\n");
+    }
+
+    #[test]
+    fn splice_header_rename_fails_closed_when_ambiguous() {
+        // #307: When a drifted header cannot be renamed in place or line-merged cleanly, surgical
+        // splice fails closed (`None`) instead of overwriting human header bytes with `after`.
         let kept = "import { dashboardLoaderRows as legacyRows } from '@/legacy';";
         let text = DASHBOARD_TSX.replace(
             "import { useState }",
@@ -2040,30 +2100,25 @@ mod tests {
         );
         let base = dashboard("dashboardLoaderRows", &[kept]);
         let target = dashboard("renamedDashboardLoaderRows", &[kept]);
-        let out = splice_projection(&text, &base, &target).unwrap();
-        let header_end = out.find("export function").unwrap();
-        assert_eq!(
-            &out[..header_end],
-            &joined(&target)[..joined(&target).find("export function").unwrap()]
-        );
         assert!(
-            out.ends_with(&text[text.find("export function").unwrap()..].replace(
-                "useState<DashboardRow[]>(dashboardLoaderRows())",
-                "useState<DashboardRow[]>(renamedDashboardLoaderRows())"
-            ))
+            splice_projection(&text, &base, &target).is_none(),
+            "ambiguous drifted header rename must fail closed"
         );
-        // The new name is already bound in the Git header: no in-place rename either.
+        // The new name is already bound by an uncommitted human import on disk: must fail closed
+        // instead of clobbering the human import (`@/other`).
         let text = DASHBOARD_TSX.replace(
             "import { useState }",
             "import { renamedDashboardLoaderRows as f } from '@/other';\nimport { useState }",
         );
-        let out = splice_projection(
-            &text,
-            &dashboard("dashboardLoaderRows", &[]),
-            &dashboard("renamedDashboardLoaderRows", &[]),
-        )
-        .unwrap();
-        assert!(!out.contains("'@/other'"), "{out}");
+        assert!(
+            splice_projection(
+                &text,
+                &dashboard("dashboardLoaderRows", &[]),
+                &dashboard("renamedDashboardLoaderRows", &[]),
+            )
+            .is_none(),
+            "drifted header with extra human import must fail closed instead of dropping it"
+        );
         // Two renamed identifiers are not a single rename; a changed module path is no rename.
         assert_eq!(
             identifier_rename("import { a, b } from 'x';", "import { c, d } from 'x';"),
@@ -2076,6 +2131,48 @@ mod tests {
         assert_eq!(
             identifier_rename("use a::{b, c};", "use a::{c, d};"),
             Some(("b".into(), "d".into()))
+        );
+    }
+
+    #[test]
+    fn splice_fails_closed_on_insertion_inside_drifted_symbols_and_conflicting_header_drift() {
+        // #307 (2a): `base` has 3 functions (a, b, c). Human edits `a` and `b` on disk while
+        // leaving `c` verbatim; SACE inserts `a2` between `a` and `b` (keeping a, b, c unchanged).
+        // `align_segments` groups a..b into one `Region::Drift` whose `plan.kept` is all true
+        // while `plan.inserts` inserts `a2` inside it: must fail closed (`None`) instead of
+        // clobbering both human edits!
+        let a = "def a():\n    return 1";
+        let b = "def b():\n    return 2";
+        let c = "def c():\n    return 3";
+        let a2 = "def a2():\n    return 15";
+        let b2 = "def b2():\n    return 25";
+        let base = proj(&[], &[("a", a), ("b", b), ("c", c)]);
+        let target_between_ab = proj(&[], &[("a", a), ("a2", a2), ("b", b), ("c", c)]);
+        let human =
+            "def a():\n    return 100\n\ndef b():\n    return 200\n\ndef c():\n    return 3\n";
+        assert!(
+            splice_projection(human, &base, &target_between_ab).is_none(),
+            "inserting a symbol inside a drifted human-edited symbol region must fail closed"
+        );
+
+        // Inserting AFTER the drifted region (between `b` and verbatim `c`) does not touch the
+        // drifted span and preserves both human edits cleanly.
+        let target_between_bc = proj(&[], &[("a", a), ("b", b), ("b2", b2), ("c", c)]);
+        let spliced = splice_projection(human, &base, &target_between_bc)
+            .expect("insert after drifted region should preserve human edits");
+        assert!(spliced.contains("return 100"), "{spliced}");
+        assert!(spliced.contains("return 200"), "{spliced}");
+        assert!(spliced.contains("def b2():\n    return 25"), "{spliced}");
+        assert!(spliced.contains("return 3"), "{spliced}");
+
+        // Conflicting edit to a container-owned import/header segment where `merge_lines` returns
+        // `None`: must fail closed instead of clobbering the human header edit.
+        let hdr_base = proj(&[IMPORT_A], &[("f", F)]);
+        let hdr_target = proj(&["import { a, b } from \"./a.js\";"], &[("f", F)]);
+        let hdr_human = format!("import {{ a_human }} from \"./a.js\";\n\n{F}\n");
+        assert!(
+            splice_projection(&hdr_human, &hdr_base, &hdr_target).is_none(),
+            "conflicting edit to drifted container-owned header must fail closed"
         );
     }
 

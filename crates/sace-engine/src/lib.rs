@@ -20,6 +20,9 @@ pub use adapter::{
     ParsedSymbol, RuntimePersistenceWarning, SimClock, SoundnessMode, SplicePolicy, SymbolAnalysis,
     SymbolRewrite, SyntaxError, ValidationHints, count_markers, visibility_is_one_of,
 };
+pub use bloat_guard::{
+    BloatCounts, BloatPolicyOptions, BloatReport, BloatSeverity, BloatSignal, BloatSignalKind,
+};
 pub use commit::DeferredStageGuard;
 pub use commit::{
     CheckedDeltaTx, DeltaCheckSlice, Phase2DeltaOutcome, load_check_slice_delta,
@@ -64,6 +67,7 @@ pub mod impact;
 pub mod merge;
 pub mod merge3;
 
+pub mod bloat_guard;
 pub mod policy;
 pub mod rename;
 pub mod router;

@@ -69,7 +69,7 @@ impl<'a> Invite<'a> {
     }
 
     fn client(&self) -> Result<LocalDaemonClient> {
-        let url = format!("https://{}/v1/repos/{}/mcp", self.authority, self.repo);
+        let url = format!("https://{}/v1/repos/{}/sgp", self.authority, self.repo);
         LocalDaemonClient::pinned(&url, self.token, self.fingerprint)
     }
 
@@ -202,23 +202,8 @@ pub(super) async fn join(home: &Path, uri: &str) -> Result<()> {
     text.push_str(&serde_json::to_string(uri)?);
     text.push('\n');
     write_private(&path, text.as_bytes())?;
-    project::configure(&std::env::current_dir()?, &["mcp", "--remote", &key], None)?;
+    project::configure(&std::env::current_dir()?, true)?;
     println!("Connected to {} on {}", invite.repo, invite.authority);
-    Ok(())
-}
-
-pub(super) async fn mcp(home: &Path, key: &str) -> Result<()> {
-    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("invalid saved remote key".into());
-    }
-    let text = std::fs::read_to_string(home.join("remotes.toml"))?;
-    let prefix = format!("{key} = ");
-    let uri = text
-        .lines()
-        .find_map(|line| line.strip_prefix(&prefix))
-        .ok_or("saved remote not found")?;
-    let uri: String = serde_json::from_str(uri).map_err(|_| "invalid saved remote")?;
-    crate::proxy::run_stdio_client(Invite::parse(&uri)?.client()?.into_http()).await?;
     Ok(())
 }
 
@@ -239,9 +224,9 @@ pub async fn serve_shared(app: Router, mut stop: watch::Receiver<bool>) -> Resul
     let certificate = CertificateDer::from(std::fs::read(cert_path)?);
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(std::fs::read(key_path)?));
     let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        crate::tls::default_crypto_provider(),
     ))
-    .with_safe_default_protocol_versions()?
+    .with_protocol_versions(&[&rustls::version::TLS13])?
     .with_no_client_auth()
     .with_single_cert(vec![certificate], key)?;
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
@@ -275,7 +260,7 @@ fn generate_certificate() -> Result<(Vec<u8>, PrivatePkcs8KeyDer<'static>)> {
     const VERSION: &[u8] = b"\xa0\x03\x02\x01\x02";
     const PKCS8_PREFIX: &[u8] = b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20";
 
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::tls::default_crypto_provider();
     let mut pkcs8 = PKCS8_PREFIX.to_vec();
     pkcs8.resize(PKCS8_PREFIX.len() + 32, 0);
     provider
@@ -283,7 +268,7 @@ fn generate_certificate() -> Result<(Vec<u8>, PrivatePkcs8KeyDer<'static>)> {
         .fill(&mut pkcs8[PKCS8_PREFIX.len()..])
         .map_err(|_| "cannot generate the TLS key")?;
     let private_key = PrivatePkcs8KeyDer::from(pkcs8);
-    let key = rustls::crypto::ring::sign::any_eddsa_type(&private_key)?;
+    let key = rustls::crypto::aws_lc_rs::sign::any_eddsa_type(&private_key)?;
     let public_key = key.public_key().ok_or("Ed25519 key has no public key")?;
     let signer = key
         .choose_scheme(&[SignatureScheme::ED25519])

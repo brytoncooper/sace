@@ -17,12 +17,12 @@ use std::process::ExitCode;
 
 const USAGE: &str = "\
 sgp hook-guard [--exit-code] [--mutations-only]\n\n\
-  Claude Code PreToolUse hook. Reads the hook JSON payload on stdin. Inside SACE-managed\n\
-  repositories it denies raw file writes, raw reads/searches of tracked source, `git worktree`,\n\
-  and `git commit`/`rebase`/`push` while an `sgp` session holds an open SACE transaction.\n\
-  Everywhere else it allows immediately.\n\n\
-  --exit-code       Deny with exit status 2 and the reason on stderr instead of hook JSON\n\
-  --mutations-only  Allow Read/Grep/Glob and shell searches (same as SACE_GUARD_READS=0)\n\n\
+  Harness-agnostic PreToolUse guardrail (Claude Code, Cursor, Codex, and generic JSON hooks).\n\
+  Reads one tool-call JSON payload on stdin. Inside SACE-managed repositories it denies raw file\n\
+  writes, raw reads/searches of tracked source, `git worktree`, and `git commit`/`rebase`/`push`\n\
+  while an `sgp` session holds an open SACE transaction. Everywhere else it allows immediately.\n\n\
+  --exit-code       Deny with exit status 2 and the reason on stderr instead of Claude hook JSON\n\
+  --mutations-only  Allow reads, searches, and shell readers (same as SACE_GUARD_READS=0)\n\n\
   SACE_BYPASS_GUARD=1 allows every call.";
 
 /// Largest hook payload the guard reads; the rest of a bigger payload is ignored.
@@ -188,23 +188,26 @@ fn emit_denial(reason: &str, options: GuardOptions) -> ExitCode {
     ExitCode::from(2)
 }
 
-/// Decides one `PreToolUse` payload (`{tool_name, tool_input, cwd?}`) using files on disk only.
+/// Decides one tool-call hook payload by generic JSON shape using files on disk only.
+///
+/// Works across Claude Code (`tool_name` + `tool_input`), Cursor (`beforeShellExecution`,
+/// `beforeReadFile`, `workspace_roots`), Codex (`tool`/`name` + `arguments`), and generic
+/// harnesses (`read_file`/`edit_file`/`grep_search`/`run_command` with `Path`/`SearchPath`/`CommandLine`).
 pub(crate) fn evaluate_hook(payload: &Value, options: GuardOptions, env: &GuardEnv) -> Decision {
     if env.bypass {
         return Decision::Allow;
     }
-    let Some(tool) = payload.get("tool_name").and_then(Value::as_str) else {
+    let Ok(tool_name) = extract_tool_name(payload) else {
         return Decision::Allow;
     };
-    let input = payload.get("tool_input").unwrap_or(&Value::Null);
-    let payload_cwd = payload
-        .get("cwd")
-        .and_then(Value::as_str)
-        .filter(|cwd| !cwd.is_empty());
-    let cwd = match (payload_cwd, env.cwd.as_deref()) {
-        (Some(cwd), base) => resolve(base.unwrap_or(Path::new("")), cwd),
-        (None, Some(base)) => canonical_best_effort(&lexical(base)),
-        (None, None) => return Decision::Allow,
+    if tool_name.is_some_and(is_sace_tool) {
+        return Decision::Allow;
+    }
+    let Some(input) = extract_input(payload) else {
+        return Decision::Allow;
+    };
+    let Ok(cwd) = extract_cwd(payload, input, env) else {
+        return Decision::Allow;
     };
     let guard = Guard {
         env,
@@ -212,34 +215,54 @@ pub(crate) fn evaluate_hook(payload: &Value, options: GuardOptions, env: &GuardE
         reads: !options.mutations_only && env.guard_reads,
         registry: OnceCell::new(),
     };
-    match tool {
-        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
-            match input_str(input, &["file_path", "notebook_path", "path"]) {
-                Some(path) if guard.is_tracked(&resolve(&guard.cwd, path)) => {
-                    Decision::deny(MUTATION_HINT)
-                }
-                _ => Decision::Allow,
+
+    if let Some(command) = input_str(input, COMMAND_KEYS) {
+        return guard.bash(command);
+    }
+
+    let Some(action) = classify_action(tool_name, input) else {
+        return Decision::Allow;
+    };
+    let paths = input_paths(input);
+    match action {
+        ActionKind::Mutation => {
+            if paths.iter().any(|raw| {
+                resolve_opt(guard.cwd.as_deref(), raw).is_some_and(|p| guard.is_tracked(&p))
+            }) {
+                Decision::deny(MUTATION_HINT)
+            } else {
+                Decision::Allow
             }
         }
-        "Read" if guard.reads => match input_str(input, &["file_path", "path"]) {
-            Some(path) if guard.is_tracked_source(&resolve(&guard.cwd, path)) => {
-                Decision::deny(READ_HINT)
-            }
-            _ => Decision::Allow,
-        },
-        "Grep" | "Glob" if guard.reads => {
-            let target = input_str(input, &["path"])
-                .map_or_else(|| guard.cwd.clone(), |path| resolve(&guard.cwd, path));
-            if guard.is_tracked_source(&target) {
+        ActionKind::Read if guard.reads => {
+            if paths.iter().any(|raw| {
+                resolve_opt(guard.cwd.as_deref(), raw).is_some_and(|p| guard.is_tracked_source(&p))
+            }) {
                 Decision::deny(READ_HINT)
             } else {
                 Decision::Allow
             }
         }
-        "Bash" => {
-            input_str(input, &["command"]).map_or(Decision::Allow, |command| guard.bash(command))
+        ActionKind::Search if guard.reads => {
+            if paths.is_empty() {
+                if guard
+                    .cwd
+                    .as_deref()
+                    .is_some_and(|dir| guard.is_tracked_source(dir))
+                {
+                    Decision::deny(READ_HINT)
+                } else {
+                    Decision::Allow
+                }
+            } else if paths.iter().any(|raw| {
+                resolve_opt(guard.cwd.as_deref(), raw).is_some_and(|p| guard.is_tracked_source(&p))
+            }) {
+                Decision::deny(READ_HINT)
+            } else {
+                Decision::Allow
+            }
         }
-        _ => Decision::Allow,
+        ActionKind::Read | ActionKind::Search => Decision::Allow,
     }
 }
 
@@ -260,7 +283,7 @@ struct SaceRepo {
 #[derive(Debug)]
 struct Guard<'a> {
     env: &'a GuardEnv,
-    cwd: PathBuf,
+    cwd: Option<PathBuf>,
     reads: bool,
     registry: OnceCell<Vec<SaceRepo>>,
 }
@@ -370,7 +393,9 @@ impl Guard<'_> {
         let mut cwd = self.cwd.clone();
         for segment in split_command(command) {
             for target in &segment.redirects {
-                if !is_device(target) && self.is_tracked(&resolve(&cwd, target)) {
+                if !is_device(target)
+                    && resolve_opt(cwd.as_deref(), target).is_some_and(|p| self.is_tracked(&p))
+                {
                     return Decision::deny(SHELL_WRITE_HINT);
                 }
             }
@@ -378,20 +403,31 @@ impl Guard<'_> {
             let Some((program, args)) = words.split_first() else {
                 continue;
             };
-            let decision = match program_name(program) {
+            let prog = program_name(program);
+            let decision = match prog {
                 "cd" => {
-                    if let Some(dir) = args.first() {
-                        cwd = resolve(&cwd, dir);
+                    if let Some(dir) = args.first()
+                        && let Some(next) = resolve_opt(cwd.as_deref(), dir)
+                    {
+                        cwd = Some(next);
                     }
                     Decision::Allow
                 }
-                "git" => self.git(&cwd, args),
-                "rg" | "ag" | "ack" if self.reads => self.search(&cwd, args, segment.piped, true),
-                "grep" | "egrep" | "fgrep" if self.reads => {
-                    self.search(&cwd, args, segment.piped, false)
+                "git" => self.git(cwd.as_deref(), args),
+                "rg" | "ag" | "ack" if self.reads => {
+                    self.search(cwd.as_deref(), args, segment.piped, true)
                 }
-                "sed" => self.sed(&cwd, args),
-                "tee" => self.any_tracked(&cwd, args.iter().filter(|arg| !arg.starts_with('-'))),
+                "grep" | "egrep" | "fgrep" if self.reads => {
+                    self.search(cwd.as_deref(), args, segment.piped, false)
+                }
+                "cat" | "head" | "tail" | "nl" | "bat" if self.reads => {
+                    read_tracked_files(self, cwd.as_deref(), prog, args)
+                }
+                "sed" => self.sed(cwd.as_deref(), args),
+                "tee" => self.any_tracked(
+                    cwd.as_deref(),
+                    args.iter().filter(|arg| !arg.starts_with('-')),
+                ),
                 _ => Decision::Allow,
             };
             if decision != Decision::Allow {
@@ -401,16 +437,22 @@ impl Guard<'_> {
         Decision::Allow
     }
 
-    fn any_tracked<'a>(&self, cwd: &Path, mut paths: impl Iterator<Item = &'a String>) -> Decision {
-        if paths.any(|path| !is_device(path) && self.is_tracked(&resolve(cwd, path))) {
+    fn any_tracked<'a>(
+        &self,
+        cwd: Option<&Path>,
+        mut paths: impl Iterator<Item = &'a String>,
+    ) -> Decision {
+        if paths.any(|path| {
+            !is_device(path) && resolve_opt(cwd, path).is_some_and(|p| self.is_tracked(&p))
+        }) {
             Decision::deny(SHELL_WRITE_HINT)
         } else {
             Decision::Allow
         }
     }
 
-    fn git(&self, cwd: &Path, args: &[String]) -> Decision {
-        let mut dir = cwd.to_path_buf();
+    fn git(&self, cwd: Option<&Path>, args: &[String]) -> Decision {
+        let mut dir = cwd.map(Path::to_path_buf);
         let mut args = args.iter();
         let subcommand = loop {
             let Some(arg) = args.next() else {
@@ -418,8 +460,10 @@ impl Guard<'_> {
             };
             match arg.as_str() {
                 "-C" => {
-                    if let Some(path) = args.next() {
-                        dir = resolve(&dir, path);
+                    if let Some(path) = args.next()
+                        && let Some(next) = resolve_opt(dir.as_deref(), path)
+                    {
+                        dir = Some(next);
                     }
                 }
                 "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path"
@@ -431,7 +475,7 @@ impl Guard<'_> {
             }
         };
         let rest: Vec<&str> = args.map(String::as_str).collect();
-        let Some(repo) = self.repo_for(&dir) else {
+        let Some(repo) = dir.as_deref().and_then(|d| self.repo_for(d)) else {
             return Decision::Allow;
         };
         let rewrites_history = match subcommand {
@@ -448,18 +492,24 @@ impl Guard<'_> {
     }
 
     /// `rg`/`grep`-style searches: the first positional is the pattern unless `-e`/`-f` gave it.
-    fn search(&self, cwd: &Path, args: &[String], piped: bool, defaults_to_cwd: bool) -> Decision {
+    fn search(
+        &self,
+        cwd: Option<&Path>,
+        args: &[String],
+        piped: bool,
+        defaults_to_cwd: bool,
+    ) -> Decision {
         let parsed = parse_tool_args(
             args,
             SEARCH_VALUE_FLAGS,
             &["-e", "-f", "--regexp", "--file"],
         );
-        let mut paths: Vec<PathBuf> = parsed
-            .operands(parsed.pattern_from_flag)
+        let operands = parsed.operands(parsed.pattern_from_flag);
+        let mut paths: Vec<PathBuf> = operands
             .iter()
-            .map(|path| resolve(cwd, path))
+            .filter_map(|path| resolve_opt(cwd, path))
             .collect();
-        if paths.is_empty() {
+        if operands.is_empty() {
             let recursive = args.iter().any(|arg| {
                 arg == "--recursive"
                     || arg == "--dereference-recursive"
@@ -471,7 +521,9 @@ impl Guard<'_> {
             if piped || !(defaults_to_cwd || recursive) {
                 return Decision::Allow;
             }
-            paths.push(cwd.to_path_buf());
+            if let Some(dir) = cwd {
+                paths.push(dir.to_path_buf());
+            }
         }
         if paths.iter().any(|path| self.is_tracked_source(path)) {
             Decision::deny(READ_HINT)
@@ -481,7 +533,7 @@ impl Guard<'_> {
     }
 
     /// `sed -i` writes its file operands; other `sed` runs only print.
-    fn sed(&self, cwd: &Path, args: &[String]) -> Decision {
+    fn sed(&self, cwd: Option<&Path>, args: &[String]) -> Decision {
         let in_place = args.iter().any(|arg| {
             arg == "--in-place"
                 || arg.starts_with("--in-place=")
@@ -987,7 +1039,7 @@ fn lexical(path: &Path) -> PathBuf {
 /// Canonicalizes the longest existing ancestor of `path` and re-appends the rest, so paths
 /// through a symlinked temp directory compare equal to registry entries.
 fn canonical_best_effort(path: &Path) -> PathBuf {
-    if let Ok(canonical) = std::fs::canonicalize(path) {
+    if let Ok(canonical) = sace_host::canonical_plain(path) {
         return canonical;
     }
     let mut missing = Vec::new();
@@ -996,7 +1048,7 @@ fn canonical_best_effort(path: &Path) -> PathBuf {
         if let Some(name) = current.file_name() {
             missing.push(name);
         }
-        if let Ok(mut canonical) = std::fs::canonicalize(parent) {
+        if let Ok(mut canonical) = sace_host::canonical_plain(parent) {
             canonical.extend(missing.iter().rev());
             return canonical;
         }
@@ -1477,5 +1529,426 @@ mod tests {
         assert!(!glob_match(b"*.tmp", b"dir/cache.tmp"));
         assert!(glob_match(b"docs/**/*.md", b"docs/a/b/c.md"));
         assert!(glob_match(b"build?", b"build1"));
+    }
+
+    #[test]
+    fn hook_guard_denies_generic_and_cross_harness_payload_shapes() {
+        let fixture = Fixture::new("generic");
+        let env = fixture.env();
+        let options = GuardOptions::default();
+        let repo = path(&fixture.repo);
+        let lib = path(&fixture.repo.join("src/lib.rs"));
+        let src_dir = path(&fixture.repo.join("src"));
+        let outside_file = path(&fixture.outside.join("notes.rs"));
+
+        let cases = [
+            // Generic / Antigravity shapes (including absolute paths without cwd)
+            (
+                json!({"tool_name": "read_file", "tool_input": {"Path": lib}}),
+                READ_HINT,
+            ),
+            (
+                json!({"tool_name": "edit_file", "tool_input": {"Path": lib, "Target": "demo", "Replacement": "next"}}),
+                MUTATION_HINT,
+            ),
+            (
+                json!({"tool_name": "write_file", "tool_input": {"Path": lib, "Content": "fn x() {}"}}),
+                MUTATION_HINT,
+            ),
+            (
+                json!({"tool_name": "grep_search", "tool_input": {"SearchPath": src_dir, "Query": "demo"}}),
+                READ_HINT,
+            ),
+            (
+                json!({"tool_name": "find_by_name", "tool_input": {"SearchDirectory": src_dir}}),
+                READ_HINT,
+            ),
+            (
+                json!({"tool_name": "run_command", "tool_input": {"CommandLine": "git worktree add ../wt"}, "cwd": repo}),
+                WORKTREE_HINT,
+            ),
+            (
+                json!({"tool_name": "run_command", "tool_input": {"CommandLine": "rg demo src/"}, "cwd": repo}),
+                READ_HINT,
+            ),
+            (
+                json!({"tool_name": "run_command", "tool_input": {"CommandLine": "sed -i 's/a/b/' src/lib.rs"}, "cwd": repo}),
+                SHELL_WRITE_HINT,
+            ),
+            // Codex shapes (`tool`/`name` + `arguments` + `cmd`/`target_file`)
+            (
+                json!({"tool": "shell", "arguments": {"cmd": "rg demo src/"}, "cwd": repo}),
+                READ_HINT,
+            ),
+            (
+                json!({"name": "apply_patch", "arguments": {"target_file": "src/lib.rs", "patch": "@@"}, "cwd": repo}),
+                MUTATION_HINT,
+            ),
+            // Cursor flat hook payloads (`beforeShellExecution` / `beforeReadFile` + `workspace_roots`)
+            (
+                json!({"hook_event_name": "beforeShellExecution", "command": "git worktree add ../wt", "workspace_roots": [repo]}),
+                WORKTREE_HINT,
+            ),
+            (
+                json!({"hook_event_name": "beforeReadFile", "file_path": lib}),
+                READ_HINT,
+            ),
+            // Unknown custom tool names caught purely by payload shape
+            (
+                json!({"tool_name": "custom_inspector", "tool_input": {"AbsolutePath": lib}}),
+                READ_HINT,
+            ),
+            (
+                json!({"tool_name": "custom_dir_scan", "tool_input": {"directory": src_dir}}),
+                READ_HINT,
+            ),
+            (
+                json!({"tool_name": "custom_patcher", "tool_input": {"target_file": lib, "new_string": "x"}}),
+                MUTATION_HINT,
+            ),
+            // No tool_name at all: flat mutation shape
+            (
+                json!({"file_path": lib, "old_string": "a", "new_string": "b"}),
+                MUTATION_HINT,
+            ),
+        ];
+
+        for (payload, expected_hint) in cases {
+            let decision = evaluate_hook(&payload, options, &env);
+            assert!(
+                denied_with(&decision, expected_hint),
+                "payload={payload} got={decision:?}"
+            );
+        }
+
+        // SACE tools and paths outside SACE repos stay allowed.
+        for payload in [
+            json!({"tool_name": "mcp__sace__sgp", "tool_input": {"path": lib}}),
+            json!({"tool_name": "sgp", "tool_input": {"Path": lib}}),
+            json!({"tool_name": "read_file", "tool_input": {"Path": outside_file}}),
+            json!({"hook_event_name": "beforeReadFile", "file_path": outside_file}),
+            json!({"tool": "shell", "arguments": {"cmd": "sgp read src/lib.rs::demo"}, "cwd": repo}),
+        ] {
+            assert_eq!(
+                evaluate_hook(&payload, options, &env),
+                Decision::Allow,
+                "{payload}"
+            );
+        }
+
+        // `--mutations-only` allows generic reads/searches while still blocking generic mutations.
+        let mutations_only = GuardOptions {
+            mutations_only: true,
+            ..GuardOptions::default()
+        };
+        assert_eq!(
+            evaluate_hook(
+                &json!({"tool_name": "read_file", "tool_input": {"Path": lib}}),
+                mutations_only,
+                &env,
+            ),
+            Decision::Allow
+        );
+        assert_eq!(
+            evaluate_hook(
+                &json!({"tool_name": "grep_search", "tool_input": {"SearchPath": src_dir, "Query": "demo"}}),
+                mutations_only,
+                &env,
+            ),
+            Decision::Allow
+        );
+        assert!(denied_with(
+            &evaluate_hook(
+                &json!({"tool_name": "edit_file", "tool_input": {"Path": lib, "Target": "a", "Replacement": "b"}}),
+                mutations_only,
+                &env,
+            ),
+            MUTATION_HINT
+        ));
+    }
+
+    #[test]
+    fn hook_guard_denies_shell_readers_of_tracked_files_only() {
+        let fixture = Fixture::new("shell-readers");
+        for command in [
+            "cat src/lib.rs",
+            "cat -n src/lib.rs",
+            "head -n 20 src/lib.rs",
+            "tail -n 10 src/lib.rs",
+            "nl -ba src/lib.rs",
+            "bat -r 1:10 src/lib.rs",
+        ] {
+            let decision = fixture.bash(command);
+            assert!(denied_with(&decision, READ_HINT), "{command}: {decision:?}");
+        }
+        let outside = path(&fixture.outside.join("notes.rs"));
+        for command in [
+            "cargo test 2>&1 | tail -n 20".to_string(),
+            "cargo test | head -n 5".to_string(),
+            "cat server.log".to_string(),
+            "cat .git/HEAD".to_string(),
+            "cat scratch/notes.md".to_string(),
+            format!("cat {outside}"),
+        ] {
+            assert_eq!(fixture.bash(&command), Decision::Allow, "{command}");
+        }
+        let mutations_only = GuardOptions {
+            mutations_only: true,
+            ..GuardOptions::default()
+        };
+        assert_eq!(
+            fixture.decide_with(
+                "Bash",
+                json!({"command": "cat src/lib.rs"}),
+                mutations_only,
+                &fixture.env(),
+            ),
+            Decision::Allow
+        );
+    }
+}
+
+/// Input object keys that carry a shell command string across agent harnesses.
+const COMMAND_KEYS: &[&str] = &["command", "CommandLine", "cmd", "shell_command", "script"];
+
+/// Input object keys that carry a file or directory target path across agent harnesses.
+const PATH_KEYS: &[&str] = &[
+    "file_path",
+    "notebook_path",
+    "path",
+    "Path",
+    "AbsolutePath",
+    "target_file",
+    "TargetFile",
+    "file",
+    "filename",
+    "directory",
+    "Directory",
+    "SearchPath",
+    "search_path",
+    "SearchDirectory",
+    "search_directory",
+    "dir",
+];
+
+/// Input object keys whose presence signals a file write or edit payload shape.
+const MUTATION_KEYS: &[&str] = &[
+    "content",
+    "Content",
+    "contents",
+    "new_string",
+    "old_string",
+    "Target",
+    "Replacement",
+    "ReplacementContent",
+    "TargetContent",
+    "edits",
+    "patch",
+    "diff",
+    "new_source",
+    "CodeContent",
+    "ReplacementChunks",
+    "Overwrite",
+    "Append",
+    "code_edit",
+];
+
+/// Input object keys whose presence signals a tree search or glob payload shape.
+const SEARCH_KEYS: &[&str] = &[
+    "pattern",
+    "Pattern",
+    "query",
+    "Query",
+    "glob",
+    "Glob",
+    "regex",
+    "SearchPath",
+    "search_path",
+    "SearchDirectory",
+    "search_directory",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActionKind {
+    Mutation,
+    Search,
+    Read,
+}
+
+fn extract_tool_name(payload: &Value) -> Result<Option<&str>, ()> {
+    if let Some(raw) = payload.get("tool_name") {
+        return raw.as_str().map(Some).ok_or(());
+    }
+    Ok(input_str(payload, &["tool", "name", "hook_event_name"]))
+}
+
+fn is_sace_tool(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "sgp"
+        || lower == "sace"
+        || lower.starts_with("mcp__sace__")
+        || lower.starts_with("sace_")
+        || lower.starts_with("sace.")
+}
+
+fn extract_input(payload: &Value) -> Option<&Value> {
+    for key in ["tool_input", "input", "arguments", "params"] {
+        if let Some(value) = payload.get(key) {
+            return value.is_object().then_some(value);
+        }
+    }
+    payload.is_object().then_some(payload)
+}
+
+fn extract_cwd(payload: &Value, input: &Value, env: &GuardEnv) -> Result<Option<PathBuf>, ()> {
+    let explicit_empty_cwd = payload
+        .get("cwd")
+        .and_then(Value::as_str)
+        .is_some_and(str::is_empty);
+    if explicit_empty_cwd && env.cwd.is_none() {
+        return Err(());
+    }
+    let payload_cwd = input_str(payload, &["cwd", "workspace_root"])
+        .or_else(|| {
+            payload
+                .get("workspace_roots")
+                .and_then(Value::as_array)
+                .and_then(|roots| roots.iter().find_map(Value::as_str))
+                .filter(|value| !value.is_empty())
+        })
+        .or_else(|| input_str(input, &["cwd", "Cwd", "working_directory", "workdir"]));
+    let resolved = match (payload_cwd, env.cwd.as_deref()) {
+        (Some(cwd), base) => Some(resolve(base.unwrap_or(Path::new("")), cwd)),
+        (None, Some(base)) => Some(canonical_best_effort(&lexical(base))),
+        (None, None) => None,
+    };
+    Ok(resolved)
+}
+
+fn input_paths(input: &Value) -> Vec<&str> {
+    PATH_KEYS
+        .iter()
+        .filter_map(|key| input.get(key).and_then(Value::as_str))
+        .filter(|value| !value.is_empty())
+        .collect()
+}
+
+fn classify_action(tool_name: Option<&str>, input: &Value) -> Option<ActionKind> {
+    let has_any_key = |keys: &[&str]| {
+        input
+            .as_object()
+            .is_some_and(|map| keys.iter().any(|key| map.contains_key(*key)))
+    };
+    if has_any_key(MUTATION_KEYS) {
+        return Some(ActionKind::Mutation);
+    }
+    if let Some(name) = tool_name {
+        let lower = name.to_ascii_lowercase();
+        let is_read_prefix = lower.starts_with("read")
+            || lower.starts_with("view")
+            || lower.starts_with("get")
+            || lower.starts_with("list")
+            || lower.starts_with("search")
+            || lower.starts_with("grep")
+            || lower.starts_with("find")
+            || lower.starts_with("glob");
+        if !is_read_prefix
+            && (matches!(
+                lower.as_str(),
+                "edit" | "write" | "multiedit" | "notebookedit" | "apply_patch"
+            ) || lower.contains("write_file")
+                || lower.contains("write_to_file")
+                || lower.contains("edit_file")
+                || lower.contains("replace_file")
+                || lower.contains("multi_replace")
+                || lower.contains("create_file")
+                || lower.contains("delete_file")
+                || lower.contains("remove_file")
+                || lower.contains("rename_file")
+                || lower.contains("patch_file"))
+        {
+            return Some(ActionKind::Mutation);
+        }
+        if matches!(
+            lower.as_str(),
+            "grep" | "glob" | "grep_search" | "find_by_name" | "ripgrep" | "file_search"
+        ) || lower.contains("grep")
+            || lower.contains("glob")
+            || lower.contains("find_by_name")
+            || lower.contains("find_files")
+        {
+            return Some(ActionKind::Search);
+        }
+    }
+    if has_any_key(SEARCH_KEYS) {
+        return Some(ActionKind::Search);
+    }
+    if input_str(input, PATH_KEYS).is_some()
+        || tool_name.is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            matches!(
+                lower.as_str(),
+                "read" | "read_file" | "view_file" | "beforereadfile" | "list_dir"
+            )
+        })
+    {
+        return Some(ActionKind::Read);
+    }
+    None
+}
+
+fn resolve_opt(base: Option<&Path>, raw: &str) -> Option<PathBuf> {
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        Some(canonical_best_effort(&lexical(path)))
+    } else {
+        base.map(|cwd| resolve(cwd, raw))
+    }
+}
+
+/// `cat`/`head`/`tail`/`nl`/`bat`: deny direct disk reads of SACE-tracked source files.
+fn read_tracked_files(
+    guard: &Guard<'_>,
+    cwd: Option<&Path>,
+    program: &str,
+    args: &[String],
+) -> Decision {
+    let value_flags: &[&str] = match program {
+        "head" | "tail" => &[
+            "-n",
+            "--lines",
+            "-c",
+            "--bytes",
+            "-s",
+            "--sleep-interval",
+            "--pid",
+        ],
+        "nl" => &["-b", "-d", "-f", "-h", "-i", "-l", "-n", "-s", "-v", "-w"],
+        "bat" => &[
+            "-l",
+            "--language",
+            "-r",
+            "--line-range",
+            "-H",
+            "--highlight-line",
+            "--theme",
+            "--style",
+            "--color",
+            "--paging",
+        ],
+        _ => &[],
+    };
+    let parsed = parse_tool_args(args, value_flags, &[]);
+    let any_tracked = parsed
+        .positionals
+        .iter()
+        .filter(|arg| arg.as_str() != "-")
+        .any(|path| {
+            !is_device(path) && resolve_opt(cwd, path).is_some_and(|p| guard.is_tracked_source(&p))
+        });
+    if any_tracked {
+        Decision::deny(READ_HINT)
+    } else {
+        Decision::Allow
     }
 }
