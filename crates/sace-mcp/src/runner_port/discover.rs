@@ -284,7 +284,10 @@ pub(super) fn python(root: &Path) -> Vec<ResolvedSuite> {
     if installed("pytest") {
         return vec![suite("pytest", &["pytest"])];
     }
-    let python = venv.as_deref().unwrap_or("python3");
+    let python = venv.or_else(|| {
+        sace_host::resolve_python(None).map(|path| path.to_string_lossy().into_owned())
+    });
+    let python = python.as_deref().unwrap_or("python");
     if pytest_configured {
         return vec![suite("pytest", &[python, "-m", "pytest"])];
     }
@@ -311,17 +314,18 @@ pub(super) fn phpunit(root: &Path) -> Vec<ResolvedSuite> {
     if !configured {
         return Vec::new();
     }
-    let program = if file(root, "vendor/bin/phpunit") {
-        "vendor/bin/phpunit"
+    let vendored = suite("phpunit", &["vendor/bin/phpunit"]);
+    if suite_program_available(root, &vendored) {
+        vec![vendored]
     } else {
-        "phpunit"
-    };
-    vec![suite("phpunit", &[program])]
+        vec![suite("phpunit", &["phpunit"])]
+    }
 }
 
 pub(super) fn gradle(root: &Path) -> Vec<ResolvedSuite> {
-    if file(root, "gradlew") {
-        return vec![suite("gradle", &["./gradlew", "test"])];
+    let wrapper = suite("gradle", &["./gradlew", "test"]);
+    if suite_program_available(root, &wrapper) {
+        return vec![wrapper];
     }
     if any_file(
         root,
@@ -428,6 +432,17 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
+    const PHPUNIT_FILE: &str = if cfg!(windows) {
+        "vendor/bin/phpunit.bat"
+    } else {
+        "vendor/bin/phpunit"
+    };
+    const GRADLE_WRAPPER_FILE: &str = if cfg!(windows) {
+        "gradlew.bat"
+    } else {
+        "gradlew"
+    };
+
     fn repo(files: &[(&str, &str)]) -> ScratchDir {
         let dir = ScratchDir::create().unwrap();
         for (path, text) in files {
@@ -461,8 +476,12 @@ mod tests {
         if installed("pytest") {
             words(&["pytest"])
         } else {
-            let _ = root;
-            words(&["python3", "-m", "pytest"])
+            let python = sace_host::resolve_python(Some(sace_host::ProjectBins::only(root)))
+                .map_or_else(
+                    || "python".into(),
+                    |path| path.to_string_lossy().into_owned(),
+                );
+            words(&[&python, "-m", "pytest"])
         }
     }
 
@@ -552,10 +571,7 @@ mod tests {
             ),
             (
                 "phpunit (vendored)",
-                vec![
-                    ("phpunit.xml.dist", "<phpunit/>"),
-                    ("vendor/bin/phpunit", ""),
-                ],
+                vec![("phpunit.xml.dist", "<phpunit/>"), (PHPUNIT_FILE, "")],
                 vec![("phpunit", words(&["vendor/bin/phpunit"]))],
             ),
             (
@@ -568,7 +584,7 @@ mod tests {
             ),
             (
                 "gradle wrapper",
-                vec![("gradlew", "#!/bin/sh\n"), ("build.gradle.kts", "")],
+                vec![(GRADLE_WRAPPER_FILE, ""), ("build.gradle.kts", "")],
                 vec![("gradle", words(&["./gradlew", "test"]))],
             ),
             (
@@ -623,11 +639,13 @@ mod tests {
         let expected = if installed("pytest") {
             ("pytest".to_owned(), vec!["pytest".to_owned()])
         } else {
+            let python = sace_host::resolve_python(None).map_or_else(
+                || "python".into(),
+                |path| path.to_string_lossy().into_owned(),
+            );
             (
                 "unittest".to_owned(),
-                ["python3", "-m", "unittest", "discover", "-s", "tests"]
-                    .map(str::to_owned)
-                    .to_vec(),
+                words(&[&python, "-m", "unittest", "discover", "-s", "tests"]),
             )
         };
         assert_eq!(found(plain.path()), [expected]);
@@ -674,10 +692,12 @@ mod tests {
 
     #[test]
     fn program_availability_checks_repo_relative_programs_on_disk() {
-        let dir = repo(&[("vendor/bin/phpunit", "")]);
+        let dir = repo(&[(PHPUNIT_FILE, ""), (GRADLE_WRAPPER_FILE, "")]);
         let vendored = super::suite("phpunit", &["vendor/bin/phpunit"]);
         assert!(suite_program_available(dir.path(), &vendored));
-        let missing = super::suite("gradle", &["./gradlew", "test"]);
+        let wrapper = super::suite("gradle", &["./gradlew", "test"]);
+        assert!(suite_program_available(dir.path(), &wrapper));
+        let missing = super::suite("gradle", &["./missing-gradlew", "test"]);
         assert!(!suite_program_available(dir.path(), &missing));
         let absent = super::suite("x", &["definitely-not-a-sace-test-program"]);
         assert!(!suite_program_available(dir.path(), &absent));

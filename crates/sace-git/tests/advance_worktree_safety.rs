@@ -119,13 +119,24 @@ fn setup_fixture(tag: &str) -> PullFixture {
 
     let seed = scratch.0.join("seed");
     git(&scratch.0, &["init", "-q", "-b", "main", "seed"]);
+    git(&seed, &["config", "core.autocrlf", "false"]);
     fs::write(seed.join("a.md"), "# Alpha\n\ninitial body\n").unwrap();
     git(&seed, &["add", "a.md"]);
     let base_sha = git_commit(&seed, "base");
     git(&seed, &["push", "-q", origin_str, "main"]);
 
     let work = scratch.0.join("work");
-    git(&scratch.0, &["clone", "-q", origin_str, "work"]);
+    git(
+        &scratch.0,
+        &[
+            "clone",
+            "-q",
+            "--config",
+            "core.autocrlf=false",
+            origin_str,
+            "work",
+        ],
+    );
     assert_eq!(git(&work, &["rev-parse", "HEAD"]), base_sha);
 
     // Import the baseline checkout into SACE before upstream advances.

@@ -124,7 +124,7 @@ pub fn find_program(
     };
     dirs.iter()
         .flat_map(|d| names.iter().map(move |n| d.join(n)))
-        .find(|p| exists(p))
+        .find(|p| exists(p) && !(windows && is_windows_app_alias(p)))
 }
 
 /// The file names `name` may have on disk: itself off Windows; on Windows itself when it already
@@ -149,9 +149,70 @@ fn file_names(name: &str, pathext: Option<&str>, windows: bool) -> Vec<String> {
     }
 }
 
+/// Finds Python in the nearest project's virtual environment, then on PATH.
+pub fn resolve_python(project: Option<ProjectBins<'_>>) -> Option<PathBuf> {
+    find_python(
+        project,
+        std::env::var_os("PATH").as_deref(),
+        std::env::var("PATHEXT").ok().as_deref(),
+        cfg!(windows),
+        Path::is_file,
+    )
+    .map(|path| plain_path(&std::path::absolute(&path).unwrap_or(path)))
+}
+
+/// Creates a command when a Python interpreter is available.
+pub fn python_command(project: Option<ProjectBins<'_>>) -> Option<Command> {
+    resolve_python(project).map(command)
+}
+
+fn find_python(
+    project: Option<ProjectBins<'_>>,
+    path_var: Option<&OsStr>,
+    pathext: Option<&str>,
+    windows: bool,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let venv_bin = if windows { "Scripts" } else { "bin" };
+    let names = ["python3", "python"];
+    project
+        .into_iter()
+        .flat_map(ProjectBins::dirs)
+        .find_map(|dir| {
+            let bin = dir.join(".venv").join(venv_bin);
+            names
+                .iter()
+                .flat_map(|name| file_names(name, pathext, windows))
+                .map(|name| bin.join(name))
+                .find(|path| exists(path))
+        })
+        .or_else(|| {
+            names
+                .iter()
+                .find_map(|name| find_program(name, None, path_var, pathext, windows, &exists))
+        })
+}
+
+// Windows exposes Store install prompts as zero-byte Python executables.
+fn is_windows_app_alias(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    path.file_name().is_some_and(|name| {
+        name.eq_ignore_ascii_case("python.exe") || name.eq_ignore_ascii_case("python3.exe")
+    }) && parent
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("WindowsApps"))
+        && parent
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name.eq_ignore_ascii_case("Microsoft"))
+        && std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.len() == 0)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ProjectBins, find_program};
+    use super::{ProjectBins, find_program, find_python};
     use std::collections::BTreeSet;
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
@@ -162,6 +223,45 @@ mod tests {
 
     fn path_var(dirs: &[&str]) -> OsString {
         std::env::join_paths(dirs).unwrap()
+    }
+
+    #[test]
+    fn windows_lookup_skips_empty_python_store_alias() {
+        let scratch = crate::ScratchDir::new("python-resolution").unwrap();
+        let aliases = scratch.path().join("microsoft").join("WindowsApps");
+        let install = scratch.path().join("Python");
+        std::fs::create_dir_all(&aliases).unwrap();
+        std::fs::create_dir_all(&install).unwrap();
+        let alias = aliases.join("python3.exe");
+        let python3 = install.join("python3.exe");
+        let python = install.join("python.exe");
+        std::fs::write(&alias, []).unwrap();
+        std::fs::write(&python3, b"interpreter").unwrap();
+        std::fs::write(&python, b"interpreter").unwrap();
+        let path = std::env::join_paths([&aliases, &install]).unwrap();
+
+        let find = || find_python(None, Some(&path), None, true, Path::is_file);
+        assert_eq!(find(), Some(python3.clone()));
+        std::fs::remove_file(python3).unwrap();
+        assert_eq!(find(), Some(python));
+        std::fs::write(&alias, b"interpreter").unwrap();
+        assert_eq!(find(), Some(alias));
+    }
+
+    #[test]
+    fn project_venv_precedes_path_python3() {
+        for (windows, venv, system) in [
+            (false, "/repo/.venv/bin/python", "/bin/python3"),
+            (true, "/repo/.venv/Scripts/python.exe", "/bin/python3.exe"),
+        ] {
+            let path = path_var(&["/bin"]);
+            let project = Some(ProjectBins::only(Path::new("/repo")));
+            let fs = files(&[venv, system]);
+            let find =
+                |project| find_python(project, Some(&path), None, windows, |p| fs.contains(p));
+            assert_eq!(find(project), Some(PathBuf::from(venv)));
+            assert_eq!(find(None), Some(PathBuf::from(system)));
+        }
     }
 
     #[test]

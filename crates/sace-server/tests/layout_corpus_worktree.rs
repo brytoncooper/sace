@@ -184,7 +184,10 @@ fn git_worktree_round_trip() {
     run_worktree_round_trip(
         "stdio",
         vec![
-            if cfg!(windows) { "python" } else { "python3" }.into(),
+            sace_host::resolve_python(None)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
             "-B".into(),
             script.to_str().unwrap().into(),
         ],

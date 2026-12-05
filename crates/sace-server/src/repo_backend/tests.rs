@@ -2016,16 +2016,29 @@ mod test_slot_tests {
         (reg, handle, dir)
     }
 
-    /// `run_tests { command: "sh", args: ["-c", script] }` on a background thread; the receiver
+    /// Invoke the probe through `run_tests` on a background thread; the receiver
     /// yields its `ToolResponse` JSON.
-    fn spawn_run(handle: &Arc<RepoHandle>, session: &str, script: String) -> mpsc::Receiver<Value> {
+    fn spawn_run(
+        handle: &Arc<RepoHandle>,
+        session: &str,
+        command: &Path,
+        probe_args: &[&str],
+    ) -> mpsc::Receiver<Value> {
+        let mut args = vec![
+            "--exact",
+            "--nocapture",
+            concat!(module_path!(), "::slot_probe")
+                .split_once("::")
+                .unwrap()
+                .1,
+            "--",
+        ];
+        args.extend_from_slice(probe_args);
+        let args = json!({"command": command, "args": args, "timeout_ms": 120_000});
         let (tx, rx) = mpsc::channel();
         let handle = Arc::clone(handle);
         let session = session.to_string();
         std::thread::spawn(move || {
-            let args = json!({
-                "command": "sh", "args": ["-c", script], "timeout_ms": 120_000,
-            });
             let _ = tx.send(run_tests(&handle, &session, &args));
         });
         rx
@@ -2042,19 +2055,46 @@ mod test_slot_tests {
         panic!("{} never appeared", path.display());
     }
 
-    /// Record the target dir, then hold the slot until the test writes a release marker.
-    /// The `command -v cargo` probe selects the Cargo pool without starting a build.
-    fn held_script(dir: &Path, tag: &str, cargo: bool) -> String {
-        let d = dir.display();
-        let prefix = if cargo {
-            "command -v cargo >/dev/null; "
-        } else {
-            ""
+    /// Give the probe a Cargo program name so it exercises the real slot classifier.
+    fn cargo_probe(dir: &Path) -> PathBuf {
+        let cargo = dir.join(format!("cargo{}", std::env::consts::EXE_SUFFIX));
+        std::fs::copy(std::env::current_exe().unwrap(), &cargo).unwrap();
+        cargo
+    }
+
+    #[test]
+    fn slot_probe() {
+        let mut args = std::env::args_os().skip_while(|arg| arg != "--").skip(1);
+        let Some(mode) = args.next() else {
+            return;
         };
-        format!(
-            "{prefix}echo \"$CARGO_TARGET_DIR\" > '{d}/started-{tag}'; i=0; \
-             while [ ! -f '{d}/release' ]; do i=$((i+1)); [ $i -gt 1200 ] && exit 3; \
-             sleep 0.05; done; echo done-{tag}"
+        let target = std::env::var("CARGO_TARGET_DIR").unwrap();
+        if mode == "hold" {
+            let dir = PathBuf::from(args.next().unwrap());
+            let tag = args.next().unwrap();
+            let tag = tag.to_str().unwrap();
+            let pending = dir.join(format!("pending-{tag}"));
+            std::fs::write(&pending, &target).unwrap();
+            std::fs::rename(pending, dir.join(format!("started-{tag}"))).unwrap();
+            wait_for(&dir.join("release"));
+        } else {
+            assert_eq!(mode, "print");
+            println!("\ntarget dir: {target}");
+        }
+    }
+
+    fn spawn_held(
+        handle: &Arc<RepoHandle>,
+        session: &str,
+        command: &Path,
+        meet: &Path,
+        tag: &str,
+    ) -> mpsc::Receiver<Value> {
+        spawn_run(
+            handle,
+            session,
+            command,
+            &["hold", meet.to_str().unwrap(), tag],
         )
     }
 
@@ -2314,14 +2354,14 @@ mod test_slot_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[cfg(unix)]
     #[test]
     fn concurrent_non_cargo_runs_get_distinct_warm_workspaces() {
         let (_reg, handle, dir) = slotted_repo("non-cargo-overlap", 1);
         let meet = dir.join("meet");
         std::fs::create_dir_all(&meet).unwrap();
-        let first = spawn_run(&handle, "first", held_script(&meet, "1", false));
-        let second = spawn_run(&handle, "second", held_script(&meet, "2", false));
+        let exe = std::env::current_exe().unwrap();
+        let first = spawn_held(&handle, "first", &exe, &meet, "1");
+        let second = spawn_held(&handle, "second", &exe, &meet, "2");
         wait_for(&meet.join("started-1"));
         wait_for(&meet.join("started-2"));
         assert_eq!(handle.mcp().cargo_slots.available(), 1);
@@ -2337,7 +2377,7 @@ mod test_slot_tests {
         let reused = run_tests(
             &handle,
             "reuse",
-            &json!({ "command": "sh", "args": ["-c", "true"] }),
+            &json!({ "command": std::env::current_exe().unwrap(), "args": ["--list"] }),
         );
         let reused_workspace = warm_workspace(&reused);
         assert!(reused_workspace == first_workspace || reused_workspace == second_workspace);
@@ -2349,7 +2389,7 @@ mod test_slot_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Issue #82: with 2 Cargo slots, two Cargo runs execute AT THE SAME TIME (both scripts are
+    /// Issue #82: with 2 Cargo slots, two Cargo runs execute AT THE SAME TIME (both probes are
     /// running before either is released) in distinct per-slot target dirs, and a third waits
     /// until one of them finishes, then reuses that slot's warm dir.
     #[test]
@@ -2358,13 +2398,14 @@ mod test_slot_tests {
         let meet = dir.join("meet");
         std::fs::create_dir_all(&meet).unwrap();
         assert_eq!(h.mcp().cargo_slots.capacity(), 2);
-        let first = spawn_run(&h, "s1", held_script(&meet, "1", true));
-        let second = spawn_run(&h, "s2", held_script(&meet, "2", true));
+        let cargo = cargo_probe(&dir);
+        let first = spawn_held(&h, "s1", &cargo, &meet, "1");
+        let second = spawn_held(&h, "s2", &cargo, &meet, "2");
         // Rendezvous: both commands are running while neither may finish yet.
         wait_for(&meet.join("started-1"));
         wait_for(&meet.join("started-2"));
         assert_eq!(h.mcp().cargo_slots.available(), 0);
-        let third = spawn_run(&h, "s3", held_script(&meet, "3", true));
+        let third = spawn_held(&h, "s3", &cargo, &meet, "3");
         assert!(
             third.recv_timeout(Duration::from_millis(300)).is_err(),
             "a third Cargo run finished while both Cargo slots were held"
@@ -2395,27 +2436,16 @@ mod test_slot_tests {
         let (_reg, h, dir) = slotted_repo("bypass", 2);
         let held: Vec<_> = (0..2).map(|_| h.mcp().cargo_slots.acquire()).collect();
         assert_eq!(h.mcp().cargo_slots.available(), 0);
-        let quick = spawn_run(
-            &h,
-            "n1",
-            "echo ok; echo \"[$CARGO_TARGET_DIR]\"".to_string(),
-        );
+        let exe = std::env::current_exe().unwrap();
+        let quick = spawn_run(&h, "n1", &exe, &["print"]);
         let report = quick
             .recv_timeout(PATIENCE)
             .expect("a non-Cargo run must not wait for a Cargo slot");
         assert_passed(&report);
-        let stdout = report["result"]["stdout"].as_str().unwrap();
         let default_dir = sace_mcp::test_runner::isolated_cargo_target_dir(None);
-        assert_eq!(
-            stdout,
-            format!("ok\n[{}]\n", default_dir.display()),
-            "non-Cargo runs keep the default target dir"
-        );
-        let cargo = spawn_run(
-            &h,
-            "c1",
-            "command -v cargo >/dev/null; echo \"$CARGO_TARGET_DIR\"".to_string(),
-        );
+        assert_target_dir(&report, &default_dir);
+        let cargo_bin = cargo_probe(&dir);
+        let cargo = spawn_run(&h, "c1", &cargo_bin, &["print"]);
         assert!(
             cargo.recv_timeout(Duration::from_millis(300)).is_err(),
             "a Cargo run finished while every Cargo slot was held"
@@ -2423,12 +2453,21 @@ mod test_slot_tests {
         drop(held);
         let report = cargo.recv_timeout(PATIENCE).unwrap();
         assert_passed(&report);
-        assert_eq!(
-            report["result"]["stdout"].as_str().unwrap().trim(),
-            slot_target_dir(None, 0).display().to_string()
-        );
+        assert_target_dir(&report, &slot_target_dir(None, 0));
         drop(h);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn assert_target_dir(report: &Value, expected: &Path) {
+        let line = format!("target dir: {}", expected.display());
+        assert!(
+            report["result"]["stdout"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .any(|candidate| candidate == line),
+            "{report}"
+        );
     }
 }
 

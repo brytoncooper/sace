@@ -76,7 +76,7 @@ impl DaemonProcess for std::process::Child {
     }
 
     fn stop(&mut self) {
-        let _ = self.kill();
+        sace_host::kill_tree(self);
         let _ = self.wait();
     }
 }
@@ -173,7 +173,10 @@ where
     .await;
     match ready {
         Ok(Ok(())) => Ok(api),
-        Ok(Err(error)) => Err(error),
+        Ok(Err(error)) => {
+            child.stop();
+            Err(error)
+        }
         Err(_) => {
             child.stop();
             Err("the SACE daemon did not become ready. Check ~/.sace/daemon.log".into())
@@ -200,7 +203,6 @@ fn spawn_server(home: &Path, addr: SocketAddr) -> super::Result<std::process::Ch
         ])
         .arg(home.join("data"))
         .env("SACE_MANAGED_STOP", home.join("stop"))
-        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(log));
     #[cfg(windows)]
@@ -208,7 +210,7 @@ fn spawn_server(home: &Path, addr: SocketAddr) -> super::Result<std::process::Ch
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0000_0008);
     }
-    Ok(command.spawn()?)
+    Ok(sace_host::spawn_in_group(&mut command)?)
 }
 
 /// The `sace-server` executable's name, run as `sace-server serve ...`.

@@ -282,7 +282,14 @@ impl Session {
         let mut child = sace_host::spawn_in_group_with_stdin(&mut command, Stdio::piped())
             .map_err(|error| {
                 let message = format!("could not start {} --lsp: {error}", executable.display());
-                if error.kind() == io::ErrorKind::NotFound {
+                // A missing working directory can also cause NotFound. Only cache an
+                // executable-wide failure when the requested working directory is valid.
+                // Windows errors 2, 3, 193, and 216 are FILE_NOT_FOUND, PATH_NOT_FOUND,
+                // BAD_EXE_FORMAT, and EXE_MACHINE_TYPE_MISMATCH. ERROR_DIRECTORY (267) is a
+                // working-directory failure.
+                let program_unavailable = error.kind() == io::ErrorKind::NotFound
+                    || (cfg!(windows) && matches!(error.raw_os_error(), Some(2 | 3 | 193 | 216)));
+                if program_unavailable && root.is_dir() {
                     Failure::Unsupported(message)
                 } else {
                     Failure::Failed(message)
@@ -728,23 +735,32 @@ mod tests {
         assert_eq!(Slots::<u8, ()>::new(0).capacity, 1);
     }
 
+    fn spawn_request(root: PathBuf, executable: PathBuf) -> Request<'static> {
+        Request {
+            executable,
+            root,
+            open: Vec::new(),
+            targets: Vec::new(),
+            watched: Vec::new(),
+            modules: Vec::new(),
+        }
+    }
+
     /// An executable that cannot start is remembered as unsupported (the caller falls back to
     /// the CLI checker without respawning it), without poisoning other executables or roots.
     #[test]
     fn a_missing_executable_is_unsupported_once_and_leaves_other_sessions_alone() {
         let pool = LspPool::with_capacity(2);
-        let missing = std::env::temp_dir().join("sace-no-such-tsgo-for-lsp-pool");
-        let request = |root: &str, executable: &PathBuf| Request {
-            executable: executable.clone(),
-            root: PathBuf::from(root),
-            open: Vec::new(),
-            targets: Vec::new(),
-            watched: Vec::new(),
-            modules: Vec::new(),
-        };
-        let first = pool.diagnose(&request("/repo-a", &missing)).unwrap_err();
+        let repo_a = sace_host::ScratchDir::new("sace-lsp-a").unwrap();
+        let repo_b = sace_host::ScratchDir::new("sace-lsp-b").unwrap();
+        let missing = repo_a.path().join("missing-tsgo.exe");
+        let first = pool
+            .diagnose(&spawn_request(repo_a.path().to_path_buf(), missing.clone()))
+            .unwrap_err();
         assert!(first.contains("could not start"), "{first}");
-        let again = pool.diagnose(&request("/repo-b", &missing)).unwrap_err();
+        let again = pool
+            .diagnose(&spawn_request(repo_b.path().to_path_buf(), missing))
+            .unwrap_err();
         assert!(again.contains("has no usable language server"), "{again}");
         let state = pool.state.lock().unwrap();
         assert!(
@@ -752,6 +768,35 @@ mod tests {
             "no slot outlives a failed start"
         );
         assert_eq!(state.unsupported.len(), 1);
+    }
+
+    #[test]
+    fn a_missing_working_directory_does_not_mark_the_executable_unsupported() {
+        let pool = LspPool::with_capacity(2);
+        let scratch = sace_host::ScratchDir::new("sace-lsp-cwd").unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let request = spawn_request(scratch.path().join("missing-root"), executable);
+
+        for _ in 0..2 {
+            let error = pool.diagnose(&request).unwrap_err();
+            assert!(error.contains("could not start"), "{error}");
+        }
+        assert!(pool.state.lock().unwrap().unsupported.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_invalid_windows_executable_is_marked_unsupported() {
+        let pool = LspPool::with_capacity(2);
+        let scratch = sace_host::ScratchDir::new("sace-lsp-exe").unwrap();
+        let executable = scratch.path().join("invalid-tsgo.exe");
+        std::fs::write(&executable, b"not a Windows executable").unwrap();
+        let request = spawn_request(scratch.path().to_path_buf(), executable);
+
+        let error = pool.diagnose(&request).unwrap_err();
+        assert!(error.contains("could not start"), "{error}");
+        let again = pool.diagnose(&request).unwrap_err();
+        assert!(again.contains("has no usable language server"), "{again}");
     }
 
     #[test]

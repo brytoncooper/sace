@@ -48,11 +48,11 @@ mod core_tests {
     fn passthrough_spec() -> (String, Vec<String>) {
         let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/passthrough_adapter.py");
-        let python = if cfg!(windows) { "python" } else { "python3" };
-        (
-            "text".into(),
-            vec![python.into(), script.display().to_string()],
-        )
+        let python = sace_host::resolve_python(None)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        ("text".into(), vec![python, script.display().to_string()])
     }
 
     fn repo_cli(raw: &[&str]) -> Result<(), super::super::CliError> {

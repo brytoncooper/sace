@@ -160,7 +160,7 @@ impl PackageManager {
                     "python"
                 }
             }
-            Self::Pip => "python3",
+            Self::Pip => "python",
             other => other.as_str(),
         }
     }
@@ -2285,9 +2285,13 @@ mod tests {
                 "{manager} {action:?}"
             );
         }
-        let program = Pip.program();
-        let mut pip = vec![program];
-        if program == "py" {
+        let resolved_python =
+            sace_host::resolve_python(None).map(|path| path.to_string_lossy().into_owned());
+        let expected_pip_program = resolved_python
+            .clone()
+            .unwrap_or_else(|| Pip.program().to_string());
+        let mut pip = vec![expected_pip_program.as_str()];
+        if resolved_python.is_none() && expected_pip_program == "py" {
             pip.push("-3");
         }
         pip.extend([
@@ -2318,7 +2322,12 @@ mod tests {
                 "{manager}"
             );
             let (program, args) = build_manager_command(manager, Sync, &[], false).unwrap();
-            assert_eq!(program, manager.program());
+            let expected_program = if manager == Pip {
+                expected_pip_program.as_str()
+            } else {
+                manager.program()
+            };
+            assert_eq!(program, expected_program);
             assert!(
                 !args.iter().any(|a| a == "-c" || a == "sh"),
                 "{manager}: {args:?}"
@@ -2904,6 +2913,11 @@ pub fn build_manager_command_for_request(
         pnpm_workspace_root,
         &mut arguments,
     )?;
+    if manager == PackageManager::Pip
+        && let Some(python) = sace_host::resolve_python(None)
+    {
+        return Ok((python.to_string_lossy().into_owned(), arguments));
+    }
     let program = manager.program();
     if manager == PackageManager::Pip && program == "py" {
         arguments.insert(0, "-3".to_string());

@@ -226,13 +226,8 @@ pub fn validate_git_url(url: &str) -> Result<GitUrlKind, String> {
         return Ok(GitUrlKind::Ssh);
     }
     if let Some(path) = strip_prefix_ignore_case(url, "file://") {
-        let path = Path::new(path);
-        if !path.is_absolute()
-            || path
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            return Err("file:// git_url must name an absolute path without `..`".to_owned());
+        if !valid_file_url_path(path) {
+            return Err("file:// git_url must name a safe absolute path".to_owned());
         }
         return Ok(GitUrlKind::File);
     }
@@ -261,6 +256,40 @@ pub fn validate_git_url(url: &str) -> Result<GitUrlKind, String> {
         return Err("git_url has an invalid repository path".to_owned());
     }
     Ok(GitUrlKind::Ssh)
+}
+
+// File URLs use URI path syntax regardless of the server's host path syntax.
+// Also accept the legacy Git for Windows spelling without a leading slash.
+fn valid_file_url_path(path: &str) -> bool {
+    let drive_absolute = matches!(
+        path.as_bytes(),
+        [b'a'..=b'z' | b'A'..=b'Z', b':', b'/' | b'\\', ..]
+    );
+    if !(path.starts_with('/') || drive_absolute) || path.contains(['?', '#']) {
+        return false;
+    }
+    decode_file_url_path(path).is_some_and(|decoded| {
+        !decoded.chars().any(char::is_control)
+            && !decoded
+                .split(['/', '\\'])
+                .any(|component| component == "..")
+    })
+}
+
+// Git decodes percent escapes before accessing the filesystem.
+fn decode_file_url_path(mut path: &str) -> Option<String> {
+    let mut decoded = Vec::with_capacity(path.len());
+    while let Some((literal, escaped)) = path.split_once('%') {
+        decoded.extend_from_slice(literal.as_bytes());
+        let hex = escaped.get(..2)?;
+        if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        decoded.push(u8::from_str_radix(hex, 16).ok()?);
+        path = &escaped[2..];
+    }
+    decoded.extend_from_slice(path.as_bytes());
+    String::from_utf8(decoded).ok()
 }
 
 fn strip_prefix_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
@@ -635,6 +664,9 @@ mod tests {
             ("ssh://git@github.com/org/repo.git", GitUrlKind::Ssh),
             ("ssh://git@host.example:2222/org/repo", GitUrlKind::Ssh),
             ("file:///srv/git/repo.git", GitUrlKind::File),
+            ("file:///C:/git/repo.git", GitUrlKind::File),
+            ("file://C:/git/repo.git", GitUrlKind::File),
+            ("file:///C:/git/my%20repo.git", GitUrlKind::File),
         ] {
             assert_eq!(validate_git_url(url), Ok(kind), "{url}");
         }
@@ -669,6 +701,12 @@ mod tests {
             "fd::17",
             "file://relative/path",
             "file:///srv/../etc",
+            "file://C:relative.git",
+            "file:///C:/git/../repo.git",
+            "file:///C:/git\\..\\repo.git",
+            "file:///srv/%2e%2e/repo.git",
+            "file:///srv/repo%00.git",
+            "file:///srv/repo%0A.git",
             "ftp://host/repo",
             "/srv/git/repo",
             "repo",

@@ -69,10 +69,12 @@ pub(crate) fn unique_suffix() -> String {
     )
 }
 
-/// The Python interpreter tests start when `SACE_PYTHON` is unset. On Windows `python3` is the
-/// Microsoft Store placeholder executable, which exits at once, so it is `python` there.
-pub(crate) fn default_python() -> &'static str {
-    if cfg!(windows) { "python" } else { "python3" }
+/// The Python interpreter tests start when `SACE_PYTHON` is unset.
+pub(crate) fn default_python() -> String {
+    sace_host::resolve_python(None)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// A `Command` running the TypeScript adapter's `tsgo`. `node_modules/.bin/tsgo` is a POSIX sh

@@ -106,7 +106,10 @@ fn layout_mcp(root: &Path, data: PathBuf) -> (Router, String, String) {
             (
                 "python".into(),
                 vec![
-                    if cfg!(windows) { "python" } else { "python3" }.into(),
+                    sace_host::resolve_python(None)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
                     "-B".into(),
                     script.display().to_string(),
                 ],

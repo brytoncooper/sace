@@ -606,8 +606,7 @@ fn spawn_tsgo_adapter() -> StdioAdapter {
 
 fn spawn_py_adapter() -> StdioAdapter {
     let script = workspace_root().join("adapters/py/sace_adapter_py.py");
-    let python =
-        std::env::var("SACE_PYTHON").unwrap_or_else(|_| crate::default_python().to_string());
+    let python = std::env::var("SACE_PYTHON").unwrap_or_else(|_| crate::default_python());
     StdioAdapter::spawn(
         "python",
         SoundnessMode::DynamicPartial,

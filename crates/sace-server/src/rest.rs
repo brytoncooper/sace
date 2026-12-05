@@ -801,17 +801,15 @@ async fn list_repos<B: RestBackend>(State(backend): State<B>, headers: HeaderMap
     ))
 }
 
-/// Harden a client-supplied `repo_root`: non-empty, NUL-free, absolute (never resolved against
-/// the server's working directory), canonicalized (symlinks and `..` resolved) and an existing
-/// directory. The canonical path is what gets registered.
+/// Validate a client-supplied `repo_root` before resolving it to an existing directory.
+/// The canonical path is what gets registered.
 fn canonical_repo_root(repo_root: &std::path::Path) -> Result<PathBuf, RestError> {
     let raw = repo_root.as_os_str();
     if raw.is_empty() {
         return Err(RestError::bad_request("repo_root must not be empty"));
     }
-    if raw.as_encoded_bytes().contains(&0) {
-        return Err(RestError::bad_request("repo_root must not contain NUL"));
-    }
+    sace_host::validate_lexical_path(repo_root)
+        .map_err(|error| RestError::bad_request(format!("repo_root {error}")))?;
     if !repo_root.is_absolute() {
         return Err(RestError::bad_request(format!(
             "repo_root `{}` must be an absolute path",
@@ -2906,6 +2904,9 @@ mod tests {
             json!({ "repo_id": "ok", "repo_root": "/tmp\u{0}/x" }),
             json!({ "repo_id": "ok", "repo_root": missing_dir }),
             json!({ "repo_id": "ok", "repo_root": traversal_to_missing }),
+            json!({ "repo_id": "ok", "repo_root": format!("{EXISTING_DIR}/src/..") }),
+            #[cfg(windows)]
+            json!({ "repo_id": "ok", "repo_root": format!(r"{EXISTING_DIR}\src/../sace-no-such-dir\..") }),
             json!({ "repo_id": "ok", "repo_root": not_a_dir }),
             json!({ "repo_id": "ok", "repo_root": 42 }),
             // Adapter / command specs are never accepted over this route: no argv or shell
@@ -2943,8 +2944,8 @@ mod tests {
     #[tokio::test]
     async fn register_repo_canonicalizes_root_and_conflicts_on_duplicates() {
         let (fake, app) = fixture();
-        // `..` inside an absolute root is resolved, never stored verbatim.
-        let dotted = format!("{EXISTING_DIR}/src/..");
+        // A current-directory component is resolved before storing the root.
+        let dotted = format!("{EXISTING_DIR}/.");
         let (status, resp) = post_repo(
             &app,
             Some("admin-tok"),

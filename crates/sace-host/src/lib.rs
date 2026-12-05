@@ -31,6 +31,9 @@
 //! Std-only and `unsafe`-free. Unlike `sace-engine`, this crate exists to touch the host: it is
 //! never a dependency of `sace-model` or `sace-engine`.
 
+pub use path::validate_lexical_path;
+pub use program::{python_command, resolve_python};
+
 mod discovery;
 mod link;
 mod member_slots;

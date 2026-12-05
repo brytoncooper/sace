@@ -1088,39 +1088,47 @@ mod affected_runner_tests {
 }
 
 mod cargo_target_dir_tests {
-    use super::{TestRunSpec, cargo_target_dir, isolated_cargo_target_dir};
-    use std::path::Path;
+    use super::{ScratchDir, TestRunSpec, cargo_target_dir, isolated_cargo_target_dir};
 
     #[test]
     fn the_spec_env_target_dir_wins_over_the_isolated_default() {
-        let root = Path::new("/repo");
+        let temp = ScratchDir::create().unwrap();
+        let root = temp.path().join("repo");
+        let slot = temp.path().join("slot-1");
+        let caller = temp.path().join("caller");
         let plain = TestRunSpec::new("cargo", vec!["test".to_string()], None, None);
         assert_eq!(
-            cargo_target_dir(&plain, Some(root)),
-            isolated_cargo_target_dir(Some(root))
+            cargo_target_dir(&plain, Some(&root)),
+            isolated_cargo_target_dir(Some(&root))
         );
-        let slotted = plain
-            .clone()
-            .with_default_cargo_target_dir(Path::new("/t/slot-1"));
-        assert_eq!(
-            cargo_target_dir(&slotted, Some(root)),
-            Path::new("/t/slot-1")
-        );
-        // An explicit caller dir is kept: the slot default never overrides it.
+        let slotted = plain.clone().with_default_cargo_target_dir(&slot);
+        assert_eq!(cargo_target_dir(&slotted, Some(&root)), slot);
+
         let mut explicit = plain;
+        let key = if cfg!(windows) {
+            "cargo_target_dir"
+        } else {
+            "CARGO_TARGET_DIR"
+        };
         explicit
             .env
-            .push(("CARGO_TARGET_DIR".to_string(), "/mine".to_string()));
-        let explicit = explicit.with_default_cargo_target_dir(Path::new("/t/slot-0"));
-        assert_eq!(cargo_target_dir(&explicit, Some(root)), Path::new("/mine"));
-        assert_eq!(
-            explicit
-                .env
-                .iter()
-                .filter(|(k, _)| k == "CARGO_TARGET_DIR")
-                .count(),
-            1
-        );
+            .push((key.to_string(), caller.to_string_lossy().into_owned()));
+        let explicit = explicit.with_default_cargo_target_dir(&slot);
+        assert_eq!(cargo_target_dir(&explicit, Some(&root)), caller);
+        assert_eq!(explicit.env.len(), 1);
+    }
+
+    #[test]
+    fn a_non_absolute_spec_target_dir_uses_the_isolated_default() {
+        let mut spec = TestRunSpec::new("cargo", vec!["test".to_string()], None, None)
+            .with_default_cargo_target_dir(std::path::Path::new("relative-target"));
+        let isolated = isolated_cargo_target_dir(None);
+        assert_eq!(cargo_target_dir(&spec, None), isolated);
+
+        if cfg!(windows) {
+            spec.env[0].1 = "/t/slot-1".to_string();
+            assert_eq!(cargo_target_dir(&spec, None), isolated);
+        }
     }
 }
 

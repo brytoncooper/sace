@@ -244,11 +244,11 @@ fn ci_steps(ci: &mut Ci, flags: &[String]) -> Result {
     }
     test_node_adapter(ci, "quint-adapter", "adapters/quint")?;
     ci.run("rs-adapter", "adapters/rs", "cargo", &["test", "--locked"])?;
-    let python = if cfg!(windows) { "python" } else { "python3" };
+    let python = sace_host::resolve_python(None).ok_or("Python interpreter required on PATH")?;
     ci.run(
         "py-adapter",
         ".",
-        python,
+        &python.to_string_lossy(),
         &[
             "-B",
             "-m",

@@ -330,6 +330,7 @@ impl Checkout {
         let repo = root.join("checkout");
         write_files(&repo, &base_files());
         git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "core.autocrlf", "false"]);
         git(&repo, &["add", "-A"]);
         git(&repo, &["commit", "-q", "--no-verify", "-m", "base"]);
         let adapter = WholeFileAdapter;

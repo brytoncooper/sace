@@ -309,45 +309,6 @@ fn new_projects_are_zero_git_listed_and_served_over_mcp_at_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A fake `pnpm` (POSIX `sh` + `awk`, no network): logs every call to `log`, and rewrites
-/// `package.json` / `pnpm-lock.yaml` deterministically for `add`, `remove` and `install`.
-fn write_fake_package_manager(path: &Path, log: &Path) {
-    let script = r##"#!/bin/sh
-set -e
-manager="$1"
-action="$2"
-shift 2
-echo "$manager $action $*" >> "__LOG__"
-specs=""
-for arg in "$@"; do
-  case "$arg" in
-    -*) ;;
-    *) specs="$specs $arg" ;;
-  esac
-done
-case "$action" in
-  add)
-    for spec in $specs; do
-      name="${spec%@*}"
-      version="${spec##*@}"
-    done
-    awk -v dep="  \"dependencies\": { \"$name\": \"$version\" }," 'NR == 1 { print; print dep; next } { print }' package.json > package.json.tmp
-    mv package.json.tmp package.json
-    printf "lockfileVersion: '9.0'\n\nimporters:\n  .:\n    dependencies:\n      %s:\n        specifier: '%s'\n" "$name" "$version" > pnpm-lock.yaml
-    ;;
-  remove)
-    awk '!/"dependencies"/' package.json > package.json.tmp
-    mv package.json.tmp package.json
-    printf "lockfileVersion: '9.0'\n\nimporters:\n  .: {}\n" > pnpm-lock.yaml
-    ;;
-  install)
-    printf "# synced\n" >> pnpm-lock.yaml
-    ;;
-esac
-"##;
-    std::fs::write(path, script.replace("__LOG__", &log.to_string_lossy())).unwrap();
-}
-
 /// `true` when `pattern` occurs in `path` at `main` of `repo`.
 fn on_main(server: &Server, repo: &str, pattern: &str, path: &str) -> bool {
     let reply = server.request(
@@ -374,16 +335,27 @@ fn head_of(server: &Server, repo: &str) -> String {
 #[test]
 fn deps_route_and_install_packages_commit_manifest_and_lockfile_offline() {
     let dir = scratch_dir("deps");
-    let fake = dir.join("fake-pnpm.sh");
     let log = dir.join("calls.log");
-    write_fake_package_manager(&fake, &log);
+    let exe = std::env::current_exe().unwrap();
+    // The override is whitespace-split. Resolve the binary via PATH so paths with
+    // spaces in the checkout or target directory still work.
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(exe.parent().unwrap().to_path_buf()).chain(std::env::split_paths(&path)),
+    )
+    .unwrap();
     let server = Server::boot(
         &dir,
         &[
             (
                 "SACE_DEPS_COMMAND_OVERRIDE",
-                format!("sh {}", fake.display()),
+                format!(
+                    "{} --exact fake_package_manager_probe --",
+                    exe.file_name().unwrap().to_str().unwrap()
+                ),
             ),
+            ("PATH", path.into_string().unwrap()),
+            ("DEPS_E2E_CALL_LOG", log.to_str().unwrap().to_string()),
             (
                 "SACE_DEPS_WORK_DIR",
                 dir.join("deps-work").to_string_lossy().into_owned(),
@@ -469,4 +441,63 @@ fn deps_route_and_install_packages_commit_manifest_and_lockfile_offline() {
     assert!(!root.join(".git").exists());
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Offline package manager subprocess for the dependency routes test.
+#[test]
+fn fake_package_manager_probe() {
+    let Some(log) = std::env::var_os("DEPS_E2E_CALL_LOG") else {
+        return;
+    };
+    let args: Vec<_> = std::env::args()
+        .skip_while(|arg| arg != "--")
+        .skip(1)
+        .collect();
+    let [manager, action, options @ ..] = args.as_slice() else {
+        panic!("missing package manager or action: {args:?}");
+    };
+    assert_eq!(manager, "pnpm");
+    let mut log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .unwrap();
+    writeln!(log_file, "{}", args.join(" ")).unwrap();
+
+    let manifest_path = "package.json";
+    let lock_path = "pnpm-lock.yaml";
+    let mut manifest: Value =
+        serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
+    match action.as_str() {
+        "add" => {
+            let spec = options.iter().find(|arg| !arg.starts_with('-')).unwrap();
+            let (name, version) = spec.rsplit_once('@').unwrap();
+            manifest["dependencies"] = json!({ (name): version });
+            std::fs::write(
+                lock_path,
+                format!(
+                    "lockfileVersion: '9.0'\n\nimporters:\n  .:\n    dependencies:\n      {name}:\n        specifier: '{version}'\n"
+                ),
+            )
+            .unwrap();
+        }
+        "remove" => {
+            manifest.as_object_mut().unwrap().remove("dependencies");
+            std::fs::write(lock_path, "lockfileVersion: '9.0'\n\nimporters:\n  .: {}\n").unwrap();
+        }
+        "install" => {
+            let mut lock = std::fs::OpenOptions::new()
+                .append(true)
+                .open(lock_path)
+                .unwrap();
+            writeln!(lock, "# synced").unwrap();
+            return;
+        }
+        _ => panic!("unexpected package manager action: {action}"),
+    }
+    std::fs::write(
+        manifest_path,
+        format!("{}\n", serde_json::to_string_pretty(&manifest).unwrap()),
+    )
+    .unwrap();
 }

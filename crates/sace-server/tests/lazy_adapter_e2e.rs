@@ -72,13 +72,14 @@ impl Fixture {
         config.compiler.max_workers = 4;
         config.adapter_idle_secs = idle_secs;
         let registry = RepoRegistry::open(config, Arc::new(sace_mcp::SystemClock)).unwrap();
+        let python = sace_host::resolve_python(None).unwrap();
         let adapters = LANGUAGES
             .iter()
             .map(|(language, _)| {
                 let log = dir.join(format!("{language}.pids"));
                 fs::write(&log, "").unwrap();
                 let command = vec![
-                    "python3".to_owned(),
+                    python.to_string_lossy().into_owned(),
                     "-u".to_owned(),
                     "-c".to_owned(),
                     ADAPTER.to_owned(),

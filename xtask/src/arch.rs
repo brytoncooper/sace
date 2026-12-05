@@ -291,17 +291,40 @@ pub(crate) fn check_architecture(root: &Path) -> Result<usize> {
     }
     let all_dirs = all_crate_src_dirs(root)?;
     let all_refs: Vec<&str> = all_dirs.iter().map(String::as_str).collect();
-    let all_crates = rust_sources(root, &all_refs)?;
-    for src in &all_crates {
+    let mut sources = load_rust_sources(root, &all_refs)?;
+    let test_modules = test_module_paths(&sources);
+    let mut production_count = 0;
+    for src in sources.iter().filter(|src| !in_modules(src, &test_modules)) {
+        production_count += 1;
         report.add('F', src, production_file_size(src), LARGE_FILE_ALLOWLIST);
         report.add('G', src, single_scratch_dir(src), &[]);
         report.add('H', src, single_http_client(src), &[]);
+        report.add('I', src, hardcoded_python(src), &[]);
+        report.add('J', src, raw_rest_canonicalize(src), &[]);
+    }
+    for src in rust_sources(root, &["xtask/src"])? {
+        report.add('I', &src, hardcoded_python(&src), &[]);
+    }
+
+    let test_dirs: Vec<String> = all_dirs
+        .iter()
+        .map(|dir| format!("{}/tests", dir.trim_end_matches("/src")))
+        .collect();
+    let test_refs: Vec<&str> = test_dirs.iter().map(String::as_str).collect();
+    sources.extend(load_rust_sources(root, &test_refs)?);
+    let unix_modules: Vec<String> = sources
+        .iter()
+        .filter(|src| src.views.code.contains("unix"))
+        .flat_map(|src| module_paths(&src.path, &unix_scope(&src.views.code).1))
+        .collect();
+    for src in sources.iter().filter(|src| !in_modules(src, &unix_modules)) {
+        report.add('K', src, unix_test_commands(src), &[]);
     }
     report.stale('A', LANGUAGE_HEURISTIC_ALLOWLIST);
     report.stale('C', GLOBAL_STATIC_ALLOWLIST);
     report.stale('F', LARGE_FILE_ALLOWLIST);
     if report.errors.is_empty() {
-        Ok(all_crates.len() + 1)
+        Ok(production_count + 1)
     } else {
         Err(format!(
             "architecture rules violated (see `cargo xtask check-architecture`, AGENTS.md §3):\n  {}",
@@ -400,27 +423,21 @@ impl RustSource {
         self.test_lines.contains(&line)
     }
 
-    /// Repo-relative path prefixes of the files of this file's out-of-line test modules.
+    /// Repo-relative paths of out-of-line test modules.
     fn test_module_prefixes(&self) -> Vec<String> {
-        let (dir, file) = self
-            .path
-            .rsplit_once('/')
-            .unwrap_or(("", self.path.as_str()));
-        let stem = file.strip_suffix(".rs").unwrap_or(file);
-        let base = if matches!(stem, "lib" | "main" | "mod") {
-            dir.to_string()
-        } else {
-            format!("{dir}/{stem}")
-        };
-        self.test_mods
-            .iter()
-            .flat_map(|name| [format!("{base}/{name}.rs"), format!("{base}/{name}/")])
-            .collect()
+        module_paths(&self.path, &self.test_mods)
     }
 }
 
-/// Every production `.rs` file under `dirs` (repo-relative), minus out-of-line test modules.
+/// Every production Rust file, excluding out-of-line test modules.
 fn rust_sources(root: &Path, dirs: &[&str]) -> Result<Vec<RustSource>> {
+    let mut sources = load_rust_sources(root, dirs)?;
+    let test_modules = test_module_paths(&sources);
+    sources.retain(|src| !in_modules(src, &test_modules));
+    Ok(sources)
+}
+
+fn load_rust_sources(root: &Path, dirs: &[&str]) -> Result<Vec<RustSource>> {
     let mut files: Vec<PathBuf> = Vec::new();
     for dir in dirs {
         let abs = root.join(dir);
@@ -436,12 +453,38 @@ fn rust_sources(root: &Path, dirs: &[&str]) -> Result<Vec<RustSource>> {
         let rel = rel.to_string_lossy().replace('\\', "/");
         sources.push(RustSource::parse(&rel, &text));
     }
-    let test_prefixes: Vec<String> = sources
+    Ok(sources)
+}
+
+fn test_module_paths(sources: &[RustSource]) -> Vec<String> {
+    sources
         .iter()
         .flat_map(RustSource::test_module_prefixes)
-        .collect();
-    sources.retain(|s| !test_prefixes.iter().any(|p| s.path.starts_with(p.as_str())));
-    Ok(sources)
+        .collect()
+}
+
+fn in_modules(src: &RustSource, modules: &[String]) -> bool {
+    modules.iter().any(|path| {
+        if path.ends_with('/') {
+            src.path.starts_with(path.as_str())
+        } else {
+            src.path == *path
+        }
+    })
+}
+
+fn module_paths(path: &str, modules: &[String]) -> Vec<String> {
+    let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
+    let stem = file.strip_suffix(".rs").unwrap_or(file);
+    let base = if matches!(stem, "lib" | "main" | "mod") {
+        dir.to_string()
+    } else {
+        format!("{dir}/{stem}")
+    };
+    modules
+        .iter()
+        .flat_map(|name| [format!("{base}/{name}.rs"), format!("{base}/{name}/")])
+        .collect()
 }
 
 /// Rule A over one file.
@@ -1067,6 +1110,226 @@ pub(crate) fn single_http_client(src: &RustSource) -> Vec<Finding> {
     out
 }
 
+/// Windows Store aliases can intercept "python3"; resolve Python through sace-host.
+fn hardcoded_python(src: &RustSource) -> Vec<Finding> {
+    if src.path.starts_with("crates/sace-host/") || !src.views.strings.contains("python3") {
+        return Vec::new();
+    }
+    let methods = ["command", "program_command", "resolve_program"];
+    command_calls(src, "sace_host", &methods, &["python3"])
+        .into_iter()
+        .filter(|&(line, _, _)| !src.is_test_line(line))
+        .map(|(line, _, name)| {
+            Finding::new(
+                line,
+                name,
+                "use sace_host::resolve_python or python_command".into(),
+            )
+        })
+        .collect()
+}
+
+/// REST handlers must go through the repository's validated path boundary.
+fn raw_rest_canonicalize(src: &RustSource) -> Vec<Finding> {
+    if src.path != "crates/sace-server/src/rest.rs"
+        && !src.path.starts_with("crates/sace-server/src/rest/")
+    {
+        return Vec::new();
+    }
+    let code: Vec<char> = src.views.code.chars().collect();
+    char_word_positions(&code, "canonicalize")
+        .into_iter()
+        .filter(|&pos| {
+            let mut before = code[..pos]
+                .iter()
+                .rev()
+                .copied()
+                .skip_while(|c| c.is_whitespace());
+            let qualified = match before.next() {
+                Some('.') => true,
+                Some(':') => before.next() == Some(':'),
+                _ => false,
+            };
+            qualified && match_token(&code, pos + "canonicalize".len(), "(").is_some()
+        })
+        .map(|pos| source_line(&code, pos))
+        .filter(|&line| !src.is_test_line(line))
+        .map(|line| {
+            Finding::new(
+                line,
+                "canonicalize",
+                "use the validated REST path boundary instead of raw canonicalize".into(),
+            )
+        })
+        .collect()
+}
+
+/// This rule also applies inside test-only modules and integration tests.
+fn unix_test_commands(src: &RustSource) -> Vec<Finding> {
+    let calls = command_calls(src, "TestRunSpec", &["new"], &["sh", "sleep", "cat", "env"]);
+    if calls.is_empty() {
+        return Vec::new();
+    }
+    let (scopes, _) = unix_scope(&src.views.code);
+    calls
+        .into_iter()
+        .filter(|&(_, pos, _)| !scopes.iter().any(|scope| scope.contains(&pos)))
+        .map(|(line, _, name)| {
+            Finding::new(
+                line,
+                name,
+                format!("Unix-only {name} in TestRunSpec; use a portable command or #[cfg(unix)]"),
+            )
+        })
+        .collect()
+}
+
+fn source_line(code: &[char], pos: usize) -> usize {
+    1 + code[..pos].iter().filter(|&&c| c == '\n').count()
+}
+
+/// Match direct string literals without treating Rust comments or strings as executable code.
+fn command_calls<'a>(
+    src: &RustSource,
+    qualifier: &str,
+    methods: &[&str],
+    commands: &[&'a str],
+) -> Vec<(usize, usize, &'a str)> {
+    if !src.views.code.contains(qualifier) {
+        return Vec::new();
+    }
+    let code: Vec<char> = src.views.code.chars().collect();
+    let strings: Vec<char> = src.views.strings.chars().collect();
+    let mut calls = Vec::new();
+    for pos in char_word_positions(&code, qualifier) {
+        let Some(method) = match_token(&code, pos + qualifier.len(), "::") else {
+            continue;
+        };
+        let Some(arg) = methods
+            .iter()
+            .find_map(|name| match_token(&code, match_token(&code, method, name)?, "("))
+        else {
+            continue;
+        };
+        let first_arg: String = code[arg..]
+            .iter()
+            .zip(&strings[arg..])
+            .take_while(|&(&code, _)| code != ',' && code != ')')
+            .map(|(&code, &literal)| if literal == '\0' { code } else { literal })
+            .collect();
+        if let Some(name) = commands
+            .iter()
+            .copied()
+            .find(|&name| string_value(first_arg.trim()) == Some(name))
+        {
+            calls.push((source_line(&code, pos), pos, name));
+        }
+    }
+    calls
+}
+
+fn match_token(code: &[char], start: usize, token: &str) -> Option<usize> {
+    let start = start
+        + code[start..]
+            .iter()
+            .take_while(|c| c.is_whitespace())
+            .count();
+    let mut chars = code[start..].iter().copied();
+    token
+        .chars()
+        .all(|c| chars.next() == Some(c))
+        .then_some(start + token.len())
+}
+
+fn string_value(literal: &str) -> Option<&str> {
+    let quoted = if let Some(raw) = literal.strip_prefix('r') {
+        let after_hashes = raw.trim_start_matches('#');
+        after_hashes.strip_suffix(&raw[..raw.len() - after_hashes.len()])?
+    } else {
+        literal
+    };
+    quoted.strip_prefix('"')?.strip_suffix('"')
+}
+
+/// Track character ranges so a Unix-gated item cannot exempt its same-line sibling.
+fn unix_scope(code: &str) -> (Vec<std::ops::Range<usize>>, Vec<String>) {
+    let code: Vec<char> = code.chars().collect();
+    let mut scopes = Vec::new();
+    let mut modules = Vec::new();
+    let mut braces = Vec::new();
+    let mut pos = 0;
+    while pos < code.len() {
+        match code[pos] {
+            '{' => braces.push(pos),
+            '}' => {
+                braces.pop();
+            }
+            '#' => {
+                let inner = code.get(pos + 1) == Some(&'!');
+                let open = pos + if inner { 2 } else { 1 };
+                if code.get(open) != Some(&'[') {
+                    pos += 1;
+                    continue;
+                }
+                let end = matching_close(&code, open);
+                let attr: String = code[open..end]
+                    .iter()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                if unix_cfg(&attr) {
+                    let scope_end = if inner {
+                        braces
+                            .last()
+                            .map_or(code.len(), |&brace| matching_close(&code, brace))
+                    } else {
+                        let scope_end = item_end(&code, end);
+                        if braces.is_empty() {
+                            let item: String = code[end..scope_end].iter().collect();
+                            modules.extend(out_of_line_mod(&item));
+                        }
+                        scope_end
+                    };
+                    scopes.push(pos..scope_end);
+                }
+                pos = end;
+                continue;
+            }
+            _ => {}
+        }
+        pos += 1;
+    }
+    (scopes, modules)
+}
+
+/// A direct Unix predicate in all(...) is sufficient. A predicate under any(...) is not.
+fn unix_cfg(attr: &str) -> bool {
+    if attr == "[cfg(unix)]" {
+        return true;
+    }
+    let Some(args) = attr
+        .strip_prefix("[cfg(all(")
+        .and_then(|s| s.strip_suffix("))]"))
+    else {
+        return false;
+    };
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (pos, ch) in args.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                if &args[start..pos] == "unix" {
+                    return true;
+                }
+                start = pos + 1;
+            }
+            _ => {}
+        }
+    }
+    &args[start..] == "unix"
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1270,5 +1533,81 @@ mod tests {
 }
 ";
         assert_eq!(lines(single_http_client, clean), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn rule_i_flags_direct_python3_calls_outside_host() {
+        let source = r##"
+sace_host::command("python3");
+sace_host :: program_command(
+    /* interpreter */ r#"python3"#, cwd);
+sace_host::resolve_program("python3", env);
+other::command("python3");
+sace_host::python_command(None);
+// sace_host::command("python3");
+let sample = "sace_host::command(\"python3\")";
+#[cfg(test)]
+fn probe() { sace_host::command("python3"); }
+"##;
+        assert_eq!(lines(super::hardcoded_python, source), vec![2, 3, 5]);
+        let host = RustSource::parse("crates/sace-host/src/program.rs", source);
+        assert!(super::hardcoded_python(&host).is_empty());
+    }
+
+    #[test]
+    fn rule_j_flags_raw_calls_in_rest_production() {
+        let source = r#"
+fn handler() {
+    std::fs::canonicalize(path);
+    fs::canonicalize(path);
+    path
+        .canonicalize();
+    canonical_repo_root(path);
+    let example = "path.canonicalize()";
+}
+#[cfg(test)]
+fn fixture() { path.canonicalize(); }
+"#;
+        let findings = |path| {
+            super::raw_rest_canonicalize(&RustSource::parse(path, source))
+                .into_iter()
+                .map(|finding| finding.line)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(findings("crates/sace-server/src/rest.rs"), vec![3, 4, 6]);
+        assert_eq!(
+            findings("crates/sace-server/src/rest/upload_stream.rs"),
+            vec![3, 4, 6]
+        );
+        assert!(findings("crates/sace-server/src/rest_client.rs").is_empty());
+    }
+
+    #[test]
+    fn rule_k_flags_ungated_unix_programs_even_in_tests() {
+        let source = r#"
+#[cfg(test)]
+mod tests {
+    fn probe() {
+        TestRunSpec::new("cat", args);
+        TestRunSpec :: new(
+            "sleep", args);
+    }
+    #[cfg(all(test, any(unix, windows)))]
+    fn either() { TestRunSpec::new("env", args); }
+    #[cfg(unix)] fn gated() {} fn sibling() { TestRunSpec::new("sh", args); }
+    #[cfg(all(test, unix))]
+    fn unix_only() { TestRunSpec::new("sh", args); }
+    mod nested {
+        #![cfg(unix)]
+        fn unix_only() { TestRunSpec::new("cat", args); }
+    }
+    fn portable() { TestRunSpec::new("cargo", args); }
+}
+"#;
+        assert_eq!(lines(super::unix_test_commands, source), vec![5, 6, 10, 11]);
+        let integration = "#![cfg(unix)]\nfn child() { TestRunSpec::new(\"env\", args); }";
+        assert!(lines(super::unix_test_commands, integration).is_empty());
+        let (_, modules) = super::unix_scope("#[cfg(unix)]\nmod unix_tests;\nmod portable;");
+        assert_eq!(modules, vec!["unix_tests"]);
     }
 }

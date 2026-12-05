@@ -818,18 +818,22 @@ impl Context<'_> {
             }
         };
         let root = canonical(self.root);
+        let repo_relative_posix = |path: &str| path.replace(std::path::MAIN_SEPARATOR, "/");
         self.changed.iter().find_map(|path| {
-            let file = root.join(path);
+            let path = repo_relative_posix(path);
+            let file = root.join(&path);
             crates
                 .iter()
                 .filter(|dir| file.starts_with(dir))
                 .max_by_key(|dir| dir.components().count())
                 .map(|dir| {
-                    let package = dir.strip_prefix(&root).unwrap_or(dir);
+                    let package = match dir.strip_prefix(&root) {
+                        Ok(relative) => repo_relative_posix(&relative.to_string_lossy()),
+                        Err(_) => dir.display().to_string(),
+                    };
                     format!(
-                        "`{path}` changed in `{}`, a local package the suite's Cargo workspace \
-                         builds",
-                        package.display()
+                        "`{path}` changed in `{package}`, a local package the suite's Cargo workspace \
+                         builds"
                     )
                 })
         })
@@ -1483,6 +1487,11 @@ mod tests {
         };
         let reason = upstream(&["docs/x.md", "crates/sace-model/src/lib.rs"]).unwrap();
         assert!(reason.contains("`crates/sace-model`"), "{reason}");
+        #[cfg(windows)]
+        assert_eq!(
+            upstream(&[r"crates\sace-model/src\lib.rs"]).as_deref(),
+            Some(reason.as_str()),
+        );
         assert_eq!(upstream(&["crates/sace-mcp/src/lib.rs"]), None);
         // Not a Cargo run: path dependencies are not consulted.
         let pytest = TestRunSpec::new("pytest", Vec::new(), None, None);

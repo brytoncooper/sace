@@ -162,7 +162,10 @@ fn crlf_checkout_import_edit_and_surgical_export() {
                 (
                     "python".to_owned(),
                     vec![
-                        if cfg!(windows) { "python" } else { "python3" }.to_owned(),
+                        sace_host::resolve_python(None)
+                            .unwrap()
+                            .to_string_lossy()
+                            .into_owned(),
                         "-B".to_owned(),
                         adapter.to_string_lossy().into_owned(),
                     ],

@@ -147,8 +147,7 @@ fn spawn_polyglot_router(root: &Path, scratch: &Path) -> RouterAdapter {
     )
     .expect("spawn TS adapter");
     let py_script = workspace_root().join("adapters/py/sace_adapter_py.py");
-    let python_bin =
-        std::env::var("SACE_PYTHON").unwrap_or_else(|_| crate::default_python().into());
+    let python_bin = std::env::var("SACE_PYTHON").unwrap_or_else(|_| crate::default_python());
     let python = StdioAdapter::spawn_with_env(
         "python",
         SoundnessMode::DynamicPartial,
